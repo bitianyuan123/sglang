@@ -1,0 +1,751 @@
+"""DataSystem backing pages for the eager, single-step CUDA DSA coordinator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import struct
+from collections import defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from functools import wraps
+
+import torch
+from hisparse_onload import (
+    DrainError,
+    PageTransfer,
+    RowLayout,
+    open_store,
+    write_blocks,
+)
+from sglang.srt.managers.hisparse_coordinator import (
+    HiSparseAct,
+    HiSparseCoordinator,
+    device_module,
+    move,
+)
+from sglang.srt.managers.hisparse_datasystem_handoff import DataSystemPDHandoff
+from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.runtime_context import get_parallel
+
+logger = logging.getLogger(__name__)
+
+
+def requires_healthy_device(method):
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        if self._device_failure is not None:
+            raise RuntimeError(
+                "DataSystem HiSparse device failed to drain; restart this worker"
+            ) from self._device_failure
+        try:
+            return method(self, *args, **kwargs)
+        except DrainError as exc:
+            self._device_failure = exc
+            raise
+
+    return checked
+
+
+@dataclass
+class _RequestPages:
+    owner: object
+    transfer: PageTransfer
+    pages: dict = field(default_factory=dict)
+    length: int = 0
+    pd_prefix_len: int = 0
+    holds: list = field(default_factory=list)
+    handoff_key: tuple | None = None
+    direct_ready: bool = False
+
+    def close(self):
+        self.owner.close()
+        self.release_holds()
+
+    def release_holds(self):
+        while self.holds:
+            self.holds[-1].release()
+            self.holds.pop()
+
+
+class DataSystemCoordinator(HiSparseCoordinator):
+    plan_only = True
+    handoff = None
+
+    def __init__(self, *, datasystem, **kwargs):
+        params = dict(datasystem)
+        pool = kwargs["token_to_kv_pool_allocator"].get_kvcache()
+        if (
+            torch.version.hip
+            or torch.device(kwargs["device"]).type != "cuda"
+            or not isinstance(pool, HiSparseDSATokenToKVPool)
+            or pool.index_kpool != 1
+            or kwargs["num_draft_tokens"]
+        ):
+            raise ValueError(
+                "DataSystem HiSparse requires single-step CUDA DSA with unpooled index keys"
+            )
+        if any(t.numel() and not t.is_contiguous() for t in pool.kv_buffer):
+            raise ValueError("DataSystem HiSparse requires contiguous MLA rows")
+        self.compatibility_id = params.pop("compatibility_id", None)
+        secret_env = params.pop("pd_handoff_secret_env", None)
+        timeout = params.pop("pd_handoff_timeout", 120)
+        if "pd_handoff_secret" in params:
+            raise ValueError("configure pd_handoff_secret_env to read the handoff key")
+        if secret_env is not None:
+            if (
+                not isinstance(secret_env, str)
+                or not secret_env.isascii()
+                or not secret_env.isidentifier()
+            ):
+                raise ValueError(
+                    "pd_handoff_secret_env requires an environment variable name"
+                )
+            secret = os.environ.get(secret_env)
+            if not secret:
+                raise ValueError(f"missing DataSystem handoff key in {secret_env}")
+            if not self.compatibility_id or get_parallel().attn_cp_size != 1:
+                raise ValueError(
+                    "DataSystem P/D handoff requires compatibility_id and single-rank DSA"
+                )
+            self.handoff = DataSystemPDHandoff(
+                self, secret, timeout, namespace=params["namespace"]
+            )
+        if self.compatibility_id is not None and (
+            not isinstance(self.compatibility_id, str) or not self.compatibility_id
+        ):
+            raise ValueError(
+                "compatibility_id must identify an immutable model and attention configuration"
+            )
+        if self.compatibility_id and (
+            get_parallel().tp_size != 1 or get_parallel().pp_size != 1
+        ):
+            raise ValueError("DataSystem prefix publication currently requires TP=PP=1")
+        ingress = params.pop("ingress_tokens", pool.page_size)
+        if type(ingress) is not int or ingress <= 0 or ingress % pool.page_size:
+            raise ValueError("ingress_tokens must be positive and page-aligned")
+        self.ingress_token_limit = ingress
+        self.store = open_store(
+            params, require_prefix_candidate=bool(self.compatibility_id)
+        )
+        super().__init__(**kwargs, ingress_tokens=ingress)
+        self.transfer = PageTransfer(self.store)
+        self.row_layout = RowLayout.linear(self.page_size, self.item_size_bytes)
+        self.index_layers = {
+            i: t for i, t in enumerate(pool.index_key_cache.buffer) if t.numel()
+        }
+        self.kv_layers = {i: t for i, t in enumerate(pool.kv_buffer) if t.numel()}
+        if any(
+            t.stride(0) * t.element_size() != self.item_size_bytes
+            for t in self.kv_layers.values()
+        ):
+            raise ValueError("host and device MLA row sizes differ")
+        largest_page = max(
+            [self.page_size * self.item_size_bytes]
+            + [
+                t.stride(0) * t.element_size()
+                for t in self.index_layers.values()
+                if self.compatibility_id
+            ]
+        )
+        if self.store.window_bytes < largest_page:
+            raise ValueError(
+                f"DataSystem window must hold one page ({largest_page} bytes)"
+            )
+        self.shards = {f"kv{i}" for i in self.kv_layers} | {
+            f"index{i}" for i in self.index_layers
+        }
+        self.requests = {}
+        self._pd_prefixes = {}
+        self._undrained_holds = []
+        self._ready_shared_layers = ()
+        self._device_failure = None
+        self._plan_columns = torch.arange(self.top_k, device=self.device)
+        if not self.enable_prefetch:
+            shape = (self.req_to_host_pool.shape[0], self.top_k)
+            self._miss_src = torch.empty(shape, dtype=torch.int64, device=self.device)
+            self._miss_dst = torch.empty(shape, dtype=torch.int32, device=self.device)
+            self._miss_count = torch.empty(
+                shape[0], dtype=torch.int32, device=self.device
+            )
+
+    def _prefix_keys(self, req, limit):
+        if (
+            not self.compatibility_id
+            or req.multimodal_inputs is not None
+            or req.input_embeds is not None
+            or req.positional_embed_overrides is not None
+            or req.lora_id is not None
+            or req.bidir_prefix_len >= 0
+            or req.session is not None
+            or req.is_dllm()
+            or req.skip_radix_cache_insert
+        ):
+            return []
+        domain = (
+            "sglang-dsa-v1",
+            self.compatibility_id,
+            req.cache_salt,
+            req.extra_key,
+            str(self.mem_pool_device.store_dtype),
+            self.page_size,
+            self.item_size_bytes,
+            sorted((i, t.shape[1], str(t.dtype)) for i, t in self.index_layers.items()),
+            sorted(self.kv_layers),
+        )
+        digest = hashlib.sha256(
+            json.dumps(domain, separators=(",", ":")).encode()
+        ).digest()
+        ids = req.origin_input_ids
+        keys = []
+        for end in range(self.page_size, min(limit, len(ids)) + 1, self.page_size):
+            page = ids[end - self.page_size : end]
+            digest = hashlib.sha256(
+                digest + struct.pack(f"<{self.page_size}q", *page)
+            ).digest()
+            keys.append(digest.hex())
+        return keys
+
+    def _index_page(self, logical_rows):
+        if isinstance(logical_rows, torch.Tensor):
+            logical_rows = logical_rows.tolist()
+        first = logical_rows[0]
+        if first % self.page_size or logical_rows != list(
+            range(first, first + self.page_size)
+        ):
+            raise ValueError("DSA indexer expects a contiguous, aligned logical page")
+        return first // self.page_size
+
+    def _index_parts(self, logical_rows):
+        page = self._index_page(logical_rows)
+        for layer, tensor in self.index_layers.items():
+            size = tensor.stride(0) * tensor.element_size()
+            yield f"index{layer}", tensor, RowLayout.linear(1, size), page, size
+
+    def _restore_index(self, shards, logical_rows):
+        for name, tensor, layout, source, _ in self._index_parts(logical_rows):
+            self.transfer.gather(shards[name], tensor, layout, layout, [(0, source)])
+
+    def _page_parts(self, tensors, pairs, logical_rows):
+        size = self.page_size * self.item_size_bytes
+        for layer in self.kv_layers:
+            yield f"kv{layer}", tensors[layer], self.row_layout, pairs, size
+        for role, tensor, layout, source, size in self._index_parts(logical_rows):
+            yield role, tensor, layout, [(source, 0)], size
+
+    def _page_matches(self, shards, parts):
+        if shards.keys() != self.shards:
+            return False
+        for role, tensor, layout, rows, size in parts:
+            ref = shards[role]
+            if ref.size != size:
+                return False
+            payload = bytearray(size)
+            write_blocks(
+                tensor, payload, layout, layout, rows, mapped=self.transfer.mapped
+            ).wait()
+            if hashlib.sha256(payload).hexdigest() != ref.digest:
+                return False
+        return True
+
+    def _publish_page(self, key, existing, parts):
+        if existing is not None:
+            return existing if self._page_matches(existing, parts) else None
+        with self.store.prefix_candidate(key, roles=self.shards) as candidate:
+            shards = {
+                role: self.transfer.write(
+                    candidate.shard_id(role), tensor, layout, layout, rows, size
+                )
+                for role, tensor, layout, rows, size in parts
+            }
+            winner = candidate.publish(shards, required_roles=self.shards)
+            return winner if candidate.matches else None
+
+    def _history_matches(self, req, keys):
+        length = len(keys) * self.page_size
+        manifests = self.store.resolve(keys)
+        if any(not page or page.keys() != self.shards for page in manifests):
+            return False
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        logical = self.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :length
+        ].long()
+        physical = self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+            logical
+        ).tolist()
+        logical = logical.tolist()
+        for i, shards in enumerate(manifests):
+            span = slice(i * self.page_size, (i + 1) * self.page_size)
+            pairs = list(zip(physical[span], range(self.page_size)))
+            parts = self._page_parts(self.kv_layers, pairs, logical[span])
+            if not self._page_matches(shards, parts):
+                return False
+        return True
+
+    def _retain_prefix(self, keys, holds):
+        complete = []
+        for key, shards in zip(keys, self.store.resolve(keys), strict=True):
+            if not shards or set(shards) != self.shards:
+                break
+            try:
+                retained = self.store.retain(key)
+            except KeyError:
+                break
+            holds.callback(retained.release)
+            complete.append(retained)
+        return complete
+
+    def pd_prefix_tokens(self, req):
+        if self.handoff and self.handoff.key(req) in self.handoff.receivers:
+            return self.handoff.receivers[self.handoff.key(req)][2]
+        return len(self._pd_prefixes.get(req.rid, ())) * self.page_size
+
+    def cancel_pd_receive(self, req):
+        if self.handoff:
+            self.handoff.cancel_receiver(self.handoff.key(req))
+        holds = self._pd_prefixes.get(req.rid)
+        if holds is not None:
+            while holds:
+                holds[-1].release()
+                holds.pop()
+            del self._pd_prefixes[req.rid]
+
+    @requires_healthy_device
+    def prepare_pd_receive(self, req, length, *, allow_prefix):
+        if self.handoff and allow_prefix and 0 < length == len(req.origin_input_ids):
+            return self.handoff.prepare(req, length)
+        if req.rid in self._pd_prefixes:
+            raise RuntimeError("PD destination was already prepared")
+        with ExitStack() as holds:
+            keys = self._prefix_keys(req, length - 1) if allow_prefix else []
+            prefix = self._retain_prefix(keys, holds) if keys else []
+            suffix = length - len(prefix) * self.page_size
+            needed = (suffix + self.page_size - 1) // self.page_size * self.page_size
+            if prefix and needed <= self.mem_pool_host.available_size():
+                self._pd_prefixes[req.rid] = prefix
+                holds.pop_all()
+            return needed
+
+    def _restore_one(self, req):
+        old = req.prefix_len
+        if old % self.page_size or (old and not req.kv.holds_kv):
+            return None
+        limit = min(
+            req.extend_end - 1, req._compute_max_prefix_len(len(req.origin_input_ids))
+        )
+        keys = self._prefix_keys(req, limit)
+        previous = old // self.page_size
+        available = self.token_to_kv_pool_allocator.available_size() // self.page_size
+        suffix = keys[previous : previous + available]
+        if not suffix:
+            return None
+        with ExitStack() as holds:
+            complete = self._retain_prefix(suffix, holds)
+            if complete and (
+                not previous or self._history_matches(req, keys[:previous])
+            ):
+                try:
+                    return self._restore_pages(complete)
+                except DrainError:
+                    self._undrained_holds.append(holds.pop_all())
+                    raise
+        return None
+
+    def _restore_pages(self, complete):
+        length = len(complete) * self.page_size
+        zero = torch.tensor([0], dtype=torch.int64)
+        size = torch.tensor([length], dtype=torch.int64)
+        locations = self.token_to_kv_pool_allocator.alloc_extend(
+            zero.to(self.device),
+            zero,
+            size.to(self.device),
+            size,
+            torch.full((1,), -1, device=self.device, dtype=torch.int64),
+            length,
+        )
+        if locations is None:
+            return None
+        try:
+            physical = self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+                locations
+            ).tolist()
+            logical = locations.tolist()
+            for i, shards in enumerate(complete):
+                span = slice(i * self.page_size, (i + 1) * self.page_size)
+                self._restore_index(shards, logical[span])
+                pairs = list(enumerate(physical[span]))
+                for layer, tensor in self.kv_layers.items():
+                    self.transfer.gather(
+                        shards[f"kv{layer}"],
+                        tensor,
+                        self.row_layout,
+                        self.row_layout,
+                        pairs,
+                    )
+        except DrainError:
+            raise
+        except KeyError:
+            self.token_to_kv_pool_allocator.free(locations)
+            return None
+        except Exception:
+            self.token_to_kv_pool_allocator.free(locations)
+            raise
+        return locations
+
+    @requires_healthy_device
+    def restore_prefill_prefixes(self, batch):
+        restored = {}
+        if self.compatibility_id:
+            try:
+                for req in batch.reqs:
+                    locations = self._restore_one(req)
+                    if locations is not None:
+                        restored[req.rid] = locations
+            except DrainError:
+                raise
+            except Exception:
+                for locations in restored.values():
+                    self.token_to_kv_pool_allocator.free(locations)
+                raise
+            for req in batch.reqs:
+                if req.rid in restored:
+                    locs = restored[req.rid]
+                    end = req.prefix_len + len(locs)
+                    if req.kv.holds_kv:
+                        self.req_to_token_pool.req_to_token[
+                            req.kv.req_pool_idx, req.prefix_len : end
+                        ] = locs
+                    req.prefix_len = req.num_matched_prefix_tokens = end
+                    req.storage_hit_length += len(locs)
+        return restored
+
+    def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=()):
+        if start != state.length:
+            raise ValueError(f"DataSystem append at {start} after {state.length} rows")
+        length = len(rows)
+        published = self.store.resolve(keys) if keys else ()
+        consumed = 0
+        while consumed < length:
+            page, offset = divmod(start + consumed, self.page_size)
+            count = min(length - consumed, self.page_size - offset)
+            shared = page < len(keys) and offset == 0 and count == self.page_size
+            transfer = self.transfer if shared else state.transfer
+            op_id = keys[page] if shared else f"page{page}_{offset}_{count}"
+            sources = rows[consumed : consumed + count]
+            if isinstance(sources, torch.Tensor):
+                sources = sources.tolist()
+            pairs = list(zip(sources, range(offset, offset + count)))
+            if shared:
+                parts = self._page_parts(
+                    tensors, pairs, logical_rows[consumed : consumed + count]
+                )
+                shards = self._publish_page(op_id, published[page], parts)
+                if shards is None:
+                    if state.owner is None:
+                        return page * self.page_size
+                    keys = ()
+                    continue
+                if state.owner is not None:
+                    hold = self.store.retain(op_id)
+                    state.holds.append(hold)
+                    shards = hold
+            else:
+                shards = {}
+                for layer in self.kv_layers:
+                    previous = state.pages.get((layer, page))
+                    role = f"kv{layer}"
+                    shards[role] = transfer.write(
+                        op_id + role,
+                        tensors[layer],
+                        self.row_layout,
+                        self.row_layout,
+                        pairs,
+                        self.page_size * self.item_size_bytes,
+                        base_ref=previous[1] if previous else None,
+                    )
+            for layer in self.kv_layers:
+                previous = state.pages.get((layer, page))
+                ref = shards[f"kv{layer}"]
+                state.pages[layer, page] = (transfer, ref)
+                if previous and previous[1] != ref:
+                    state.owner.discard(previous[1])
+            consumed += count
+        state.length += length
+
+    def _new_state(self):
+        owner = self.store.private_request()
+        return _RequestPages(owner, self.transfer.for_store(owner.store))
+
+    def _admit(self, req, rows, tensors, logical_rows):
+        slot = req.kv.req_pool_idx
+        if slot in self.requests:
+            raise RuntimeError("HiSparse request slot is still occupied")
+        state = self._new_state()
+        state.holds = self._pd_prefixes.pop(req.rid, [])
+        state.pd_prefix_len = state.length = len(state.holds) * self.page_size
+        try:
+            keys = self._prefix_keys(req, len(logical_rows))
+            for page, hold in enumerate(state.holds):
+                span = slice(page * self.page_size, (page + 1) * self.page_size)
+                self._restore_index(hold, logical_rows[span])
+                for layer in self.kv_layers:
+                    state.pages[layer, page] = self.transfer, hold[f"kv{layer}"]
+            self._write_rows(
+                state,
+                state.length,
+                rows,
+                tensors,
+                keys=keys,
+                logical_rows=logical_rows[state.length :],
+            )
+        except DrainError:
+            self._undrained_holds.append(state)
+            raise
+        except Exception:
+            state.close()
+            raise
+        self.requests[slot] = state
+
+    def _set_logical_rows(self, slot, length):
+        self.req_to_host_pool[slot, :length] = torch.arange(length, device=self.device)
+
+    @requires_healthy_device
+    def publish_pd_snapshot(self, req):
+        if not self.handoff:
+            return None
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        try:
+            self.handoff.publish(req)
+        except DrainError:
+            raise
+        except (BufferError, KeyError, RuntimeError, ValueError, OSError) as exc:
+            return f"DataSystem snapshot publication failed: {exc}"
+        return None
+
+    @requires_healthy_device
+    def accept_pd_snapshot(self, req):
+        if self.handoff:
+            try:
+                return self.handoff.accept(req)
+            except DrainError:
+                raise
+            except (BufferError, KeyError, RuntimeError, ValueError, OSError) as exc:
+                return True, f"DataSystem snapshot import failed: {exc}"
+        return True, None
+
+    def poll_pd_snapshot(self, req, native_failed):
+        if self.handoff:
+            return self.handoff.poll(req, native_failed)
+        return "native"
+
+    @requires_healthy_device
+    def publish_finished_prefill(self, req):
+        keys = self._prefix_keys(req, req.extend_end)
+        if not keys:
+            return
+        n = len(keys) * self.page_size
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        logical = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :n].long()
+        physical = self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+            logical
+        )
+        return self._write_rows(
+            _RequestPages(None, self.transfer),
+            0,
+            physical.cpu(),
+            self.kv_layers,
+            keys=keys,
+            logical_rows=logical.cpu(),
+        )
+
+    @requires_healthy_device
+    def admit_request_into_staging(self, req):
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        slot = req.kv.req_pool_idx
+        logical = self.req_to_token_pool.req_to_token[slot, : req.extend_end].long()
+        physical = self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+            logical
+        )
+        start = device_module.Event()
+        start.record()
+        self._admit(req, physical.cpu(), self.kv_layers, logical.cpu())
+        self._set_logical_rows(slot, logical.numel())
+        finish = device_module.Event()
+        finish.record()
+        req.hisparse_staging = True
+        move([HiSparseAct(start, finish, req)], self.ack_staging_queue)
+
+    @requires_healthy_device
+    def admit_request_direct(self, req):
+        slot = req.kv.req_pool_idx
+        length = self.host_token_len(req.kv.kv_allocated_len)
+        if slot not in self.requests:
+            suffix = length - self.pd_prefix_tokens(req)
+            indices = self.req_to_host_pool[slot, :suffix].cpu()
+            logical = self.req_to_token_pool.req_to_token[slot, :length].cpu()
+            self._admit(req, indices, self.mem_pool_host.kv_buffer, logical)
+        elif self.handoff is None or self.requests[
+            slot
+        ].handoff_key != self.handoff.key(req):
+            raise RuntimeError(
+                "DataSystem direct admission found an occupied request slot"
+            )
+        elif self.requests[slot].direct_ready:
+            return
+        try:
+            super().admit_request_direct(req)
+        finally:
+            if length <= self.device_buffer_size:
+                try:
+                    event = device_module.Event()
+                    event.record()
+                    event.synchronize()
+                except BaseException as exc:
+                    raise DrainError("PD ingress preload did not drain") from exc
+        allocated = self.mem_pool_host.allocated_host_indices(
+            self.req_to_host_pool, slot, self.req_to_host_pool_allocated_len[slot]
+        )
+        self.mem_pool_host.free(allocated)
+        self.req_to_host_pool_allocated_len[slot] = 0
+        self._set_logical_rows(slot, length)
+        self.requests[slot].direct_ready = True
+
+    def _preload_to_device_buffer(self, req):
+        slot = req.kv.req_pool_idx
+        state = self.requests[slot]
+        if not state.pd_prefix_len:
+            return super()._preload_to_device_buffer(req)
+        targets = self.req_to_device_buffer[slot, : state.length].tolist()
+        plan = [(slot, pos, target) for pos, target in enumerate(targets)]
+        for layer in self.kv_layers:
+            self._apply_plan(plan, layer)
+
+    @requires_healthy_device
+    def _eager_backup_previous_token(
+        self, seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+    ):
+        pending = []
+        for slot, length in zip(req_pool_indices_cpu.tolist(), seq_lens_cpu.tolist()):
+            if self._skip_first_backup[slot]:
+                self._skip_first_backup[slot] = False
+            elif length - 1 != self.requests[slot].length:
+                pending.append((slot, length - 2))
+        if not pending:
+            return
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        slots, positions = zip(*pending)
+        hot = [min(pos, self.device_buffer_size) for pos in positions]
+        rows = self.req_to_device_buffer[list(slots), hot].tolist()
+        for (slot, pos), src in zip(pending, rows):
+            self._write_rows(self.requests[slot], pos, [src], self.kv_layers)
+            self.req_to_host_pool[slot, pos] = pos
+
+    def _apply_plan(self, plan, layer):
+        groups = defaultdict(list)
+        for slot, source, target in plan:
+            state = self.requests[slot]
+            if not 0 <= source < state.length:
+                raise ValueError("HiSparse miss points outside committed request rows")
+            page, offset = divmod(source, self.page_size)
+            groups[slot, page].append((offset, target))
+        for (slot, page), pairs in groups.items():
+            transfer, ref = self.requests[slot].pages[layer, page]
+            transfer.gather(
+                ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs
+            )
+
+    @requires_healthy_device
+    def _run_swap_in_kernel(
+        self,
+        req_pool_indices,
+        compressed_seq_lens,
+        top_k_result,
+        layer_id,
+        record_plan=False,
+    ):
+        n = req_pool_indices.numel()
+        self._miss_count[:n].zero_()
+        try:
+            result = super()._run_swap_in_kernel(
+                req_pool_indices,
+                compressed_seq_lens,
+                top_k_result,
+                layer_id,
+                record_plan=True,
+            )
+            mask = self._plan_columns < self._miss_count[:n, None]
+            positions = req_pool_indices[:, None].expand(-1, self.top_k)
+            plan = torch.stack(
+                (positions, self._miss_src[:n], self._miss_dst[:n]), dim=-1
+            )[mask].tolist()
+        except RuntimeError as exc:
+            raise DrainError("CUDA did not confirm the HiSparse miss plan") from exc
+        try:
+            self._apply_plan(plan, layer_id)
+            for skip in self._prefetch_groups.get(layer_id, ()):
+                self._apply_plan(plan, skip)
+        except DrainError:
+            raise
+        except Exception:
+            evicted = defaultdict(list)
+            for slot, source, _ in plan:
+                evicted[slot].append(source)
+            for slot, sources in evicted.items():
+                identities = self.req_device_buffer_tokens[
+                    layer_id, slot, : self.device_buffer_size
+                ]
+                failed = identities.new_tensor(sources)
+                identities.masked_fill_(torch.isin(identities, failed), -1)
+            raise
+        return result
+
+    @requires_healthy_device
+    def swap_in_selected_pages(
+        self, req_pool_indices, compressed_seq_lens, top_k_result, layer_id
+    ):
+        if self._pool_layer_index is not None:
+            layer_id = self._pool_layer_index[layer_id]
+        if self._is_shared_index_layer[layer_id]:
+            if layer_id not in self._ready_shared_layers:
+                raise RuntimeError("DataSystem shared-index anchor did not complete")
+            return self.top_k_device_locs_buffer[
+                : req_pool_indices.numel(), : self.top_k
+            ]
+        self._ready_shared_layers = ()
+        result = self._run_swap_in_kernel(
+            req_pool_indices, compressed_seq_lens, top_k_result, layer_id
+        )
+        self._ready_shared_layers = self._prefetch_groups.get(layer_id, ())
+        return result
+
+    @requires_healthy_device
+    def release_request(self, req):
+        slot = req.kv.req_pool_idx
+        super().release_request(req)
+        self.cancel_pd_receive(req)
+        state = self.requests.get(slot)
+        if state:
+            state.close()
+            del self.requests[slot]
+
+    @requires_healthy_device
+    def destroy(self):
+        if self.handoff:
+            self.handoff.close()
+        for state in list(self.requests.values()):
+            state.close()
+        self.requests.clear()
+        for prefix in self._pd_prefixes.values():
+            for hold in prefix:
+                hold.release()
+        self._pd_prefixes.clear()
+        if self.transfer.profile:
+            logger.info("DataSystem HiSparse transfers %s", self.transfer.stats())
+        super().destroy()

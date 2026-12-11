@@ -7,14 +7,15 @@ Tests cover:
 - Batch multi-request correctness
 """
 
+import json
 import os
+import secrets
 import unittest
 from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
-
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
@@ -539,6 +540,52 @@ class TestHiSparseUnit(unittest.TestCase):
         self._cleanup_req(req, kv_loc, logical_only=True)
         self._assert_sizes_restored(initial, "long_seq")
 
+    @unittest.skipUnless(is_cuda(), "CUDA RecordMissPlan + SkipIO")
+    def test_plan_only_mixed_hot_and_cold_rows(self):
+        c = self.coordinator
+        length = DEVICE_BUFFER_SIZE + self.page_size * 2
+        req = _make_req("mixed-plan", list(range(length)))
+        self._alloc_req_slot(req)
+        logical = self._alloc_kv(req, length, logical_only=True)
+        self._populate_host_pool(req, length)
+        c.admit_request_direct(req)
+        try:
+            slots, lengths = self._make_batch_tensors([req], [length])
+            selected = torch.arange(TOP_K, dtype=torch.int32, device=DEVICE)[None]
+            c.num_real_reqs.fill_(1)
+            c.swap_in_selected_pages(slots, lengths, selected, 0)
+            cold = TOP_K
+            selected[0, 0] = cold
+            device_bytes = self.device_pool.kv_buffer[0].view(torch.uint8)
+            before = device_bytes.clone()
+            with (
+                unittest.mock.patch.object(c, "plan_only", True),
+                unittest.mock.patch.object(
+                    c,
+                    "_miss_src",
+                    torch.empty_like(selected, dtype=torch.int64),
+                    create=True,
+                ),
+                unittest.mock.patch.object(
+                    c, "_miss_dst", torch.empty_like(selected), create=True
+                ),
+                unittest.mock.patch.object(
+                    c, "_miss_count", torch.zeros_like(lengths), create=True
+                ),
+            ):
+                found = c._run_swap_in_kernel(
+                    slots, lengths, selected, 0, record_plan=True
+                )
+                self.assertEqual(c._miss_count[0].item(), 1)
+                self.assertEqual(
+                    c._miss_src[0, 0].item(),
+                    c.req_to_host_pool[req.kv.req_pool_idx, cold].item(),
+                )
+                self.assertEqual(c._miss_dst[0, 0].item(), found[0, 0].item())
+                self.assertTrue(torch.equal(before, device_bytes))
+        finally:
+            self._cleanup_req(req, logical, logical_only=True)
+
     # ==================================================================
     # Test: Kernel LRU replacement across multiple decode steps
     # ==================================================================
@@ -712,6 +759,192 @@ class TestHiSparseUnit(unittest.TestCase):
     # ==================================================================
     # Test: Staging (PD Colocate) path
     # ==================================================================
+    def _datasystem_coordinator(self, secret=None):
+        from sglang.srt.managers.hisparse_datasystem import DataSystemCoordinator
+
+        options = json.loads(os.environ["SGLANG_TEST_HISPARSE_DATASYSTEM"])
+        options.setdefault("compatibility_id", "sglang-test-synthetic-bf16-v1")
+        options.setdefault("ingress_tokens", self.page_size)
+        if secret is not None:
+            options["pd_handoff_secret_env"] = "SGLANG_TEST_HANDOFF_KEY"
+            env = unittest.mock.patch.dict(os.environ, SGLANG_TEST_HANDOFF_KEY=secret)
+            env.start()
+            self.addCleanup(env.stop)
+        coordinator = DataSystemCoordinator(
+            datasystem=options,
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.allocator,
+            top_k=TOP_K,
+            device_buffer_size=DEVICE_BUFFER_SIZE,
+            device=DEVICE,
+            tp_group=self.tp_group,
+            num_draft_tokens=0,
+        )
+        self.addCleanup(coordinator.destroy)
+        return coordinator
+
+    @staticmethod
+    def _datasystem_req(name, length):
+        req = _make_req(name, list(range(length)))
+        req.input_embeds = req.positional_embed_overrides = None
+        req.multimodal_inputs = None
+        req.cache_salt = req.extra_key = req.session = req.lora_id = None
+        req.bootstrap_host = req.bootstrap_port = req.bootstrap_room = None
+        req.bidir_prefix_len = -1
+        req.skip_radix_cache_insert = False
+        req.is_dllm = lambda: False
+        req._compute_max_prefix_len = lambda n: n - 1
+        req.prefix_len = req.storage_hit_length = 0
+        req.extend_end = length
+        return req
+
+    @unittest.skipUnless(
+        os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
+    )
+    def test_datasystem_remote_rows(self):
+        coordinator = self._datasystem_coordinator()
+        self.coordinator = coordinator
+        length = DEVICE_BUFFER_SIZE + 2 * self.page_size + 1
+
+        first = self._datasystem_req("synthetic-a", length)
+        self._alloc_req_slot(first)
+        logical = self._alloc_kv(first, length)
+        self._write_device_patterns(logical, length)
+        for layer, tensor in coordinator.index_layers.items():
+            tensor.fill_(layer + 17)
+
+        move([first], KeyedReqList(ListKind.PREFILL_LAUNCHED))
+        coordinator.admit_request_into_staging(first)
+        get_device_module().synchronize()
+        first_page = coordinator._prefix_keys(first, length)[0]
+        manifest = coordinator.store.retain(first_page)
+        try:
+            expected_owner = os.environ.get("SGLANG_TEST_HISPARSE_OWNER_ID")
+            if expected_owner:
+                refs = list(manifest.values())
+                for ref, (size, workers) in zip(
+                    refs, coordinator.store.locations(refs), strict=True
+                ):
+                    self.assertEqual(size, ref.size)
+                    self.assertIn(expected_owner, workers)
+        finally:
+            manifest.release()
+        coordinator.move_ready_reqs(KeyedReqList(ListKind.DECODING))
+        self.assertFalse(first.hisparse_staging)
+        self.assertEqual(
+            coordinator.mem_pool_host.available_size(), coordinator.ingress_token_limit
+        )
+        top = torch.arange(
+            length - 1 - TOP_K, length - 1, device=DEVICE, dtype=torch.int32
+        )
+        slots, lengths = self._make_batch_tensors([first], [length])
+        coordinator.num_real_reqs.fill_(1)
+        for layer in range(LAYER_NUM):
+            dst = coordinator.swap_in_selected_pages(slots, lengths, top[None], layer)
+            self._assert_kv_correct(dst[0], top, layer, TOP_K)
+        # All selected rows now reside in Hot. One change must fetch only that row.
+        resident = set(
+            coordinator.req_device_buffer_tokens[
+                0, first.kv.req_pool_idx, :DEVICE_BUFFER_SIZE
+            ].tolist()
+        )
+        cold = next(pos for pos in range(length - 1) if pos not in resident)
+        with unittest.mock.patch.object(
+            coordinator.store, "acquire_read", wraps=coordinator.store.acquire_read
+        ) as reads:
+            coordinator.swap_in_selected_pages(slots, lengths, top[None], 0)
+            reads.assert_not_called()
+            mixed = top.clone()
+            mixed[0] = cold
+            dst = coordinator.swap_in_selected_pages(slots, lengths, mixed[None], 0)
+            self.assertEqual(coordinator._miss_count[0].item(), 1)
+            self.assertGreater(reads.call_count, 0)
+            self._assert_kv_correct(dst[0], mixed, 0, TOP_K)
+        self._cleanup_req(first, logical)
+
+        second = self._datasystem_req("synthetic-b", length)
+        for tensor in coordinator.index_layers.values():
+            tensor.zero_()
+        imported = coordinator.restore_prefill_prefixes(SimpleNamespace(reqs=[second]))[
+            second.rid
+        ]
+        self.addCleanup(self.allocator.free, imported)
+        self.assertEqual(second.prefix_len, length - 1)
+        phys = coordinator.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+            imported
+        )
+        for layer, tensor in coordinator.index_layers.items():
+            index_pages = imported[:: self.page_size] // self.page_size
+            self.assertTrue((tensor[index_pages] == layer + 17).all().item())
+            self._assert_kv_correct(phys[:4], torch.arange(4), layer, 4)
+
+    @unittest.skipUnless(
+        os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
+    )
+    def test_datasystem_remote_rows_pd_snapshot(self):
+        secret = secrets.token_hex(32)
+        p = self._datasystem_coordinator(secret)
+        d = self._datasystem_coordinator(secret)
+        self.coordinator = d
+        length = 2 * self.page_size + 1
+        a = self._datasystem_req("pd-p", length)
+        b = self._datasystem_req("pd-d", length)
+        room = secrets.randbits(62)
+        for req in (a, b):
+            req.bootstrap_host, req.bootstrap_port, req.bootstrap_room = (
+                "test-p",
+                8998,
+                room,
+            )
+            self._alloc_req_slot(req)
+        src = self._alloc_kv(a, length)
+        dst = self._alloc_kv(b, length, logical_only=True)
+        self._write_device_patterns(src, length)
+        src_pages = src[:: self.page_size] // self.page_size
+        dst_pages = dst[:: self.page_size] // self.page_size
+        for layer, tensor in p.index_layers.items():
+            tensor[src_pages] = layer + 17
+            tensor[dst_pages] = 249
+        self.assertEqual(
+            d.prepare_pd_receive(b, length, allow_prefix=True), self.page_size
+        )
+        d.mem_pool_host.alloc_paged_token_slots(
+            d.req_to_host_pool,
+            d.req_to_host_pool_allocated_len,
+            b.kv.req_pool_idx,
+            0,
+            self.page_size,
+        )
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        offer = next(iter(p.handoff.senders.values()))
+        tail = offer.state.pages[0, 2][1]
+        expected_owner = os.environ.get("SGLANG_TEST_HISPARSE_OWNER_ID")
+        if expected_owner:
+            _, workers = offer.state.owner.store.locations([tail])[0]
+            self.assertIn(expected_owner, workers)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        d.admit_request_direct(b)
+        for layer, tensor in d.index_layers.items():
+            self.assertTrue((tensor[dst_pages[:-1]] == layer + 17).all().item())
+            self.assertEqual(tensor[dst_pages[-1], 0].item(), layer + 17)
+            self.assertEqual(
+                tensor[
+                    dst_pages[-1],
+                    self.page_size * d.mem_pool_device.index_key_bytes_per_token,
+                ].item(),
+                layer + 17,
+            )
+            self._assert_kv_correct(
+                d.req_to_device_buffer[b.kv.req_pool_idx, :length],
+                torch.arange(length),
+                layer,
+                length,
+            )
+        self._cleanup_req(b, dst, logical_only=True)
+        self.allocator.free(src)
+        self._free_req_slot(a)
+
     def test_request_lifecycle_staging_path(self):
         """prefill -> staging DMA -> move_ready -> swap-in -> finish."""
         initial = self._get_initial_sizes()

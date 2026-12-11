@@ -1,0 +1,801 @@
+"""CPU coordinator tests. HISPARSE_DS_CONFIG selects real workers for the prefill/decode loop."""
+
+import importlib.util
+import json
+import os
+import sys
+import unittest
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import torch
+
+from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
+from hisparse_onload.testing import NativeKVFixture, load_test_sdk
+
+SGLANG = Path(__file__).resolve().parents[3]
+SRT = SGLANG / "python/sglang/srt"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class CPUKernel:
+    def _run_swap_in_kernel(self, slots, lengths, top, layer, record_plan=False):
+        assert record_plan and self.plan_only
+        self._miss_src[0, :2] = top[0]
+        self.req_device_buffer_tokens[layer, 0, :2] = top[0]
+        self._miss_dst[0, :2] = torch.tensor([9, 10])
+        self._miss_count[0] = 2
+        return self._miss_dst[:1]
+
+    def release_request(self, req):
+        pass
+
+    def host_token_len(self, length):
+        return length
+
+    def admit_request_direct(self, req):
+        self.preload_rows = self.req_to_host_pool[
+            req.kv.req_pool_idx, : req.kv.kv_allocated_len
+        ].clone()
+
+
+def cpu_modules():
+    if os.environ.get("HISPARSE_DS_CONFIG"):
+        from yr.datasystem import hisparse as sdk
+    else:
+        sdk = load_test_sdk()
+    with patch.dict(sys.modules, {"yr.datasystem.hisparse": sdk}):
+        handoff = load(
+            "cpu_datasystem_pd", SRT / "managers/hisparse_datasystem_handoff.py"
+        )
+    names = {
+        "sglang.srt.managers.hisparse_datasystem_handoff": handoff,
+        "yr.datasystem.hisparse": sdk,
+        "sglang.srt.managers.hisparse_coordinator": SimpleNamespace(
+            HiSparseCoordinator=CPUKernel,
+            HiSparseAct=lambda *args: args,
+            device_module=SimpleNamespace(Event=Mock),
+            move=lambda acts, dest: dest.extend(acts),
+        ),
+        "sglang.srt.mem_cache.hisparse_memory_pool": SimpleNamespace(
+            HiSparseDSATokenToKVPool=object
+        ),
+        "sglang.srt.runtime_context": SimpleNamespace(get_parallel=Mock()),
+        "sglang.srt.environ": SimpleNamespace(envs=Mock()),
+    }
+    with patch.dict(sys.modules, names):
+        coordinator = load(
+            "cpu_datasystem_coordinator", SRT / "managers/hisparse_datasystem.py"
+        )
+        cache = load(
+            "sglang.srt.mem_cache.hicache_storage", SRT / "mem_cache/hicache_storage.py"
+        )
+        storage = load(
+            "cpu_datasystem_storage", SRT / "mem_cache/storage/datasystem.py"
+        )
+    return sdk, coordinator, cache, storage
+
+
+class TestHostOnload(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sdk, cls.coord, cls.cache, cls.plugin = cpu_modules()
+
+    def setUp(self):
+        self.client = NativeKVFixture()
+        store = self.sdk.HiSparseStore(self.client, 128)
+        c = self.coord.DataSystemCoordinator.__new__(self.coord.DataSystemCoordinator)
+        self.c = c
+        c.store = store
+        c.requests = {}
+        c._pd_prefixes = {}
+        c._undrained_holds = []
+        c._device_failure = None
+        c.device = "cpu"
+        c.page_size = c.top_k = 2
+        c.device_buffer_size = 4
+        c._plan_columns = torch.arange(c.top_k)
+        c.item_size_bytes = 3
+        c.compatibility_id = "weights_and_attention_v1"
+        c.transfer = PageTransfer(store)
+        c.row_layout = RowLayout.linear(c.page_size, c.item_size_bytes)
+        c.kv_layers = {0: torch.arange(48, dtype=torch.uint8).reshape(16, 3)}
+        c.index_layers = {0: torch.arange(32, dtype=torch.uint8).reshape(8, 4)}
+        c.mem_pool_device = SimpleNamespace(
+            store_dtype=torch.uint8,
+            translate_loc_from_full_to_hisparse_device=lambda x: x,
+        )
+        c.shards = {"kv0", "index0"}
+        c.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(16).expand(2, -1)
+        )
+        c.req_to_host_pool = torch.full((2, 16), -1, dtype=torch.int64)
+        c.req_to_device_buffer = torch.ones_like(c.req_to_host_pool)
+        c.req_device_buffer_tokens = torch.full((1, 2, 5), 17, dtype=torch.int32)
+        c.token_to_kv_pool_allocator = Mock()
+        c.token_to_kv_pool_allocator.available_size.return_value = 8
+        c.token_to_kv_pool_allocator.alloc_extend.side_effect = lambda *args: (
+            torch.arange(6, 6 + args[-1])
+        )
+        c.ack_staging_queue = []
+        c._miss_count = torch.zeros(2, dtype=torch.int32)
+        c._miss_src = torch.zeros((2, 2), dtype=torch.int64)
+        c._miss_dst = torch.zeros((2, 2), dtype=torch.int32)
+        c._prefetch_groups = {}
+        c._pool_layer_index = None
+        c._is_shared_index_layer = [False]
+        c._ready_shared_layers = ()
+        c._skip_first_backup = [True, True]
+        c.decode_producer_stream = None
+
+    def req(self, slot, *, salt="tenant-a"):
+        return SimpleNamespace(
+            rid=str(slot),
+            bootstrap_host="prefill-a",
+            bootstrap_port=8998,
+            bootstrap_room=74231,
+            kv=SimpleNamespace(req_pool_idx=slot, holds_kv=False, kv_allocated_len=5),
+            origin_input_ids=[2, 3, 4, 5, 6],
+            input_embeds=None,
+            multimodal_inputs=None,
+            positional_embed_overrides=None,
+            session=None,
+            lora_id=None,
+            bidir_prefix_len=-1,
+            skip_radix_cache_insert=False,
+            is_dllm=lambda: False,
+            cache_salt=salt,
+            extra_key=None,
+            extend_end=5,
+            prefix_len=0,
+            storage_hit_length=0,
+            _compute_max_prefix_len=lambda n: n - 1,
+        )
+
+    def test_only_public_prefixes_require_candidate_sdk(self):
+        c = self.coord
+        args = {
+            "token_to_kv_pool_allocator": Mock(),
+            "num_draft_tokens": 0,
+            "device": "cuda",
+        }
+        args["token_to_kv_pool_allocator"].get_kvcache.return_value = SimpleNamespace(
+            index_kpool=1, kv_buffer=[torch.zeros(2, 2)], page_size=2
+        )
+        with (
+            patch.object(
+                c, "open_store", side_effect=RuntimeError("connect")
+            ) as connect,
+            patch.object(
+                c, "get_parallel", return_value=SimpleNamespace(tp_size=1, pp_size=1)
+            ),
+        ):
+            for options in ({}, {"compatibility_id": "v1"}):
+                with self.assertRaisesRegex(RuntimeError, "connect"):
+                    c.DataSystemCoordinator(datasystem=options, **args)
+                connect.assert_called_with({}, require_prefix_candidate=bool(options))
+
+    def purge_prefixes(self, store, keys):
+        op_ids = []
+        for key, shards in zip(keys, store.resolve(keys), strict=True):
+            if shards:
+                op_ids.append(store.prefix_candidate(key).publish_op_id)
+                op_ids.extend(ref.op_id for ref in shards.values())
+        store.purge_offline(op_ids)
+
+    def test_prefill_prefix_decode_and_release(self):
+        c = self.c
+        config = os.environ.get("HISPARSE_DS_CONFIG")
+        if config:
+            c.store = open_store(json.loads(Path(config).read_text()))
+            c.transfer = PageTransfer(c.store)
+        salt = uuid4().hex
+        a, b = self.req(0, salt=salt), self.req(1, salt=salt)
+        keys = c._prefix_keys(a, 5)
+        if config:
+            self.addCleanup(self.purge_prefixes, c.store, keys)
+            self.addCleanup(lambda: c.release_request(a) if 0 in c.requests else None)
+        kv = c.kv_layers[0].clone()
+        index = c.index_layers[0].clone()
+        c.admit_request_into_staging(a)
+        self.assertTrue(a.hisparse_staging)
+        self.assertEqual(len(keys), 2)
+        if config:
+            manifests = c.store.resolve(keys)
+            self.assertTrue(all(set(page) == c.shards for page in manifests))
+            refs = [ref for page in manifests for ref in page.values()]
+            placements = c.store.locations(refs)
+            expected_owner = os.environ.get("HISPARSE_EXPECTED_OWNER_ID")
+            for ref, (size, workers) in zip(refs, placements, strict=True):
+                self.assertEqual(size, ref.size)
+                self.assertTrue(workers)
+                if expected_owner:
+                    self.assertIn(expected_owner, workers)
+        c.index_layers[0][3:5].zero_()
+        restored = c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+        self.assertEqual(b.prefix_len, 4)
+        self.assertEqual(restored[b.rid].tolist(), [6, 7, 8, 9])
+        self.assertTrue(torch.equal(c.kv_layers[0][6:10], kv[:4]))
+        self.assertTrue(torch.equal(c.index_layers[0][3:5], index[:2]))
+        c._eager_backup_previous_token(None, None, torch.tensor([6]), torch.tensor([0]))
+        c._eager_backup_previous_token(None, None, torch.tensor([7]), torch.tensor([0]))
+        self.assertEqual(c.requests[0].length, 6)
+        locs = c.swap_in_selected_pages(
+            torch.tensor([0]), torch.tensor([7]), torch.tensor([[2, 5]]), 0
+        )
+        self.assertTrue(torch.equal(c.kv_layers[0][locs[0].long()], kv[[2, 1]]))
+        self.assertEqual(c.store.window_used, 0)
+        private_store = c.requests[0].owner.store
+        _, tail = c.requests[0].pages[0, 2]
+        self.assertEqual(private_store.query_commit(tail.op_id), tail)
+        c.release_request(a)
+        self.assertIsNone(private_store.query_commit(tail.op_id))
+        self.assertNotIn(0, c.requests)
+        if not config:
+            self.assertFalse(any(self.client.refcounts.values()))
+        self.assertTrue(all(c.store.resolve(keys)))
+        self.assertFalse(
+            any(c.store.resolve(c._prefix_keys(self.req(1, salt="other"), 5)))
+        )
+
+    def test_conflicting_public_page_keeps_current_request_private(self):
+        c = self.c
+        a, b = self.req(0), self.req(1)
+        c.publish_finished_prefill(a)
+        c.kv_layers[0][0:4] += 3
+        expected = c.kv_layers[0][0:4].clone()
+        self.assertEqual(c.publish_finished_prefill(b), 0)
+        c.admit_request_into_staging(b)
+        self.assertFalse(c.requests[1].holds)
+        c._apply_plan([(1, 0, 9), (1, 3, 10)], 0)
+        self.assertTrue(torch.equal(c.kv_layers[0][[9, 10]], expected[[0, 3]]))
+        c.release_request(b)
+        c.restore_prefill_prefixes(SimpleNamespace(reqs=[a]))
+        self.assertTrue(torch.equal(c.kv_layers[0][6:10], expected - 3))
+
+    def test_prefix_publishers_keep_their_own_history(self):
+        a, client = self.c, self.client
+        self.setUp()
+        b = self.c
+        b.store = self.sdk.HiSparseStore(client, 128)
+        config = os.environ.get("HISPARSE_DS_CONFIG")
+        salt = uuid4().hex
+        req = self.req(0, salt=salt)
+        keys = a._prefix_keys(req, 5)
+        for c in (a, b):
+            if config:
+                c.store = open_store(json.loads(Path(config).read_text()))
+            c.transfer = PageTransfer(c.store)
+        if config:
+            self.addCleanup(self.purge_prefixes, a.store, keys)
+
+        original = a.transfer.write
+        writes = []
+
+        def fail_on_second(*args, **kwargs):
+            if writes:
+                raise OSError("interrupted candidate")
+            ref = original(*args, **kwargs)
+            writes.append(ref)
+            return ref
+
+        with (
+            patch.object(a.transfer, "write", side_effect=fail_on_second),
+            self.assertRaisesRegex(OSError, "interrupted candidate"),
+        ):
+            a.publish_finished_prefill(req)
+        self.assertEqual(b.store.resolve(keys), [None, None])
+
+        a.kv_layers[0][:4] += 10
+        a.index_layers[0][:2] += 30
+        barrier = Barrier(2)
+
+        def compete(c):
+            original = c.transfer.write
+            first = True
+
+            def rendezvous(*args, **kwargs):
+                nonlocal first
+                ref = original(*args, **kwargs)
+                if first:
+                    first = False
+                    barrier.wait(timeout=30)
+                return ref
+
+            with patch.object(c.transfer, "write", side_effect=rendezvous):
+                return c.publish_finished_prefill(req)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(compete, (a, b)))
+        self.assertCountEqual(results, [None, 0])
+        winner, loser = (a, b) if results[0] is None else (b, a)
+        with patch.object(
+            winner.transfer, "write", wraps=winner.transfer.write
+        ) as repeat_write:
+            self.assertIsNone(winner.publish_finished_prefill(req))
+            repeat_write.assert_not_called()
+        for page, shards in enumerate(winner.store.resolve(keys)):
+            for role, expected in (
+                ("kv0", winner.kv_layers[0][page * 2 : page * 2 + 2]),
+                ("index0", winner.index_layers[0][page]),
+            ):
+                with winner.store.acquire_read(shards[role]) as lease:
+                    self.assertEqual(bytes(lease.view), expected.numpy().tobytes())
+
+        loser.admit_request_into_staging(req)
+        try:
+            self.assertFalse(loser.requests[0].holds)
+            original = loser.kv_layers[0][:4].clone()
+            loser._apply_plan([(0, 0, 9), (0, 3, 10)], 0)
+            torch.testing.assert_close(loser.kv_layers[0][[9, 10]], original[[0, 3]])
+        finally:
+            loser.release_request(req)
+        tail = self.req(1, salt=salt)
+        tail.prefix_len = 2
+        tail.kv.holds_kv = True
+        self.assertFalse(loser.restore_prefill_prefixes(SimpleNamespace(reqs=[tail])))
+        self.assertEqual(tail.prefix_len, 2)
+        loser.token_to_kv_pool_allocator.alloc_extend.assert_not_called()
+
+    def test_chunk_continuation_requires_matching_kv_and_indexer(self):
+        c = self.c
+        c.publish_finished_prefill(self.req(0))
+        for tensor in (c.index_layers[0], c.kv_layers[0]):
+            with self.subTest(shape=tensor.shape):
+                b = self.req(1)
+                b.prefix_len = 2
+                b.kv.holds_kv = True
+                tensor[0, 0] += 1
+                try:
+                    self.assertFalse(
+                        c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+                    )
+                    self.assertEqual((b.prefix_len, b.storage_hit_length), (2, 0))
+                    c.token_to_kv_pool_allocator.alloc_extend.assert_not_called()
+                finally:
+                    tensor[0, 0] -= 1
+
+    def test_chunk_continuation_owns_imported_pages(self):
+        c = self.c
+        c.publish_finished_prefill(self.req(0))
+        b = self.req(1)
+        b.kv.holds_kv = True
+        b.prefix_len = 2
+        c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+        self.assertEqual(b.prefix_len, 4)
+        self.assertEqual(b.storage_hit_length, 2)
+        self.assertEqual(c.req_to_token_pool.req_to_token[1, :4].tolist(), [0, 1, 6, 7])
+        self.assertEqual(c.requests, {})
+
+    def test_missing_index_truncates_prefix(self):
+        c = self.c
+        a = self.req(0)
+        c.admit_request_into_staging(a)
+        (tail,) = c.store.resolve([c._prefix_keys(a, 5)[1]])
+        del self.client.objects[tail["index0"].key]
+        b = self.req(1)
+        c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+        self.assertEqual(b.prefix_len, 2)
+
+    def test_capacity_truncates_on_page_boundary(self):
+        c = self.c
+        c.admit_request_into_staging(self.req(0))
+        c.token_to_kv_pool_allocator.available_size.return_value = 3
+        b = self.req(1)
+        c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+        self.assertEqual(b.prefix_len, 2)
+
+    def test_same_step_only_materializes_recorded_misses(self):
+        c = self.c
+        req = self.req(0)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        slots, lengths = torch.tensor([0]), torch.tensor([5])
+        selected = torch.tensor([[1, 3]])
+        hot = torch.tensor([[9, 10]], dtype=torch.int32)
+        c.kv_layers[0][9].copy_(c.kv_layers[0][1])
+        expected = c.kv_layers[0][[1, 3]].clone()
+        c.kv_layers[0][10].fill_(255)
+        c._miss_src.fill_(999)
+
+        def plan(*args, record_plan):
+            self.assertTrue(record_plan)
+            if not torch.equal(c.kv_layers[0][10], expected[1]):
+                c._miss_count[0] = 1
+                c._miss_src[0, 0] = 3
+                c._miss_dst[0, 0] = hot[0, 1]
+            return hot
+
+        with (
+            patch.object(CPUKernel, "_run_swap_in_kernel", side_effect=plan),
+            patch.object(c.store, "acquire_read", wraps=c.store.acquire_read) as reads,
+        ):
+            for _ in range(2):
+                result = c.swap_in_selected_pages(slots, lengths, selected, 0)
+                torch.testing.assert_close(c.kv_layers[0][result[0].long()], expected)
+                self.assertEqual(reads.call_count, 1)
+
+    def test_planned_failure_invalidates_residency(self):
+        c = self.c
+        c.admit_request_into_staging(self.req(0))
+        c.transfer.gather = Mock(side_effect=ValueError("truncated read"))
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            c.swap_in_selected_pages(
+                torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
+            )
+        self.assertEqual(
+            c.req_device_buffer_tokens[0, 0, :4].tolist(), [-1, -1, 17, 17]
+        )
+        self.assertTrue((c.req_device_buffer_tokens[0, 1, :4] == 17).all())
+
+    def test_shared_layer_waits_for_whole_group(self):
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0].clone() + 100
+        c.shards.add("kv1")
+        c._prefetch_groups = {0: [1]}
+        c._is_shared_index_layer = [False, True]
+        c.top_k_device_locs_buffer = c._miss_dst
+        c.admit_request_into_staging(self.req(0))
+        inputs = torch.tensor([0]), torch.tensor([5]), torch.tensor([[0, 2]])
+        with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
+            c.swap_in_selected_pages(*inputs, 1)
+        c.swap_in_selected_pages(*inputs, 0)
+        dst = c.swap_in_selected_pages(*inputs, 1)
+        self.assertTrue(
+            torch.equal(c.kv_layers[1][dst[0].long()], c.kv_layers[1][[0, 2]])
+        )
+        c.transfer.gather = Mock(side_effect=ValueError("bad data"))
+        with self.assertRaises(ValueError):
+            c.swap_in_selected_pages(*inputs, 0)
+        with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
+            c.swap_in_selected_pages(*inputs, 1)
+
+    def test_undrained_gather_blocks_release_and_slot_reuse(self):
+        c = self.c
+        req = self.req(0)
+        c.admit_request_into_staging(req)
+        c.transfer.gather = Mock(side_effect=DrainError("no acknowledgement"))
+        inputs = torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
+        with self.assertRaises(DrainError):
+            c.swap_in_selected_pages(*inputs)
+        with self.assertRaisesRegex(RuntimeError, "restart this worker"):
+            c.release_request(req)
+        with self.assertRaisesRegex(RuntimeError, "restart this worker"):
+            c.admit_request_into_staging(self.req(0))
+        self.assertIn(0, c.requests)
+
+    def test_undrained_import_quarantines_worker(self):
+        c = self.c
+        a = self.req(0)
+        c.admit_request_into_staging(a)
+        c.transfer.gather = Mock(side_effect=DrainError("no device acknowledgement"))
+        with self.assertRaises(DrainError):
+            c.restore_prefill_prefixes(SimpleNamespace(reqs=[self.req(1)]))
+        c.token_to_kv_pool_allocator.free.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "restart this worker"):
+            c.release_request(a)
+        self.assertIn(0, c.requests)
+
+    def handoff_peers(self):
+        source, client = self.c, self.client
+        self.setUp()
+        dest = self.c
+        dest.store = self.sdk.HiSparseStore(client, 128)
+        dest.transfer = PageTransfer(dest.store)
+        for peer in (source, dest):
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32)
+            peer.mem_pool_device.index_key_bytes_per_token = 1
+            peer.mem_pool_host = SimpleNamespace(available_size=lambda: 2)
+        return source, dest
+
+    def test_pd_private_tail_ack_and_destination_writer(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        self.assertEqual(d.pd_prefix_tokens(b), 4)
+        ticket = d.handoff.ticket(b)
+        self.assertEqual(ticket, p.handoff.ticket(a))
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        offer = next(iter(p.handoff.senders.values()))
+        private = offer.state.pages[0, 2][1]
+        with self.assertRaises((RuntimeError, BufferError, ValueError)):
+            offer.state.owner.put("late", b"incorrect")
+        self.assertEqual(p.poll_pd_snapshot(a, False), "pending")
+        d.kv_layers[0].fill_(234)
+        d.index_layers[0].fill_(155)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(d.index_layers[0][2].tolist(), [8, 155, 10, 155])
+        self.assertTrue(torch.equal(d.index_layers[0][:2], p.index_layers[0][:2]))
+        self.assertEqual(d.store.handoff_status(ticket), "acked")
+        offer.last_check = 0
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertEqual(p.poll_pd_snapshot(a, False), "native")
+        self.assertFalse(p.store._writer.exist([private.key])[0])
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        d._write_rows(d.requests[1], 5, [0], d.kv_layers)
+        d._apply_plan([(1, 4, 7), (1, 5, 8)], 0)
+        self.assertTrue(torch.equal(d.kv_layers[0][7], p.kv_layers[0][4]))
+        self.assertTrue(torch.equal(d.kv_layers[0][8], d.kv_layers[0][0]))
+        d.release_request(b)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_room_cancel_and_stale_claim(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        d.cancel_pd_receive(b)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertEqual(p.poll_pd_snapshot(a, True), "failed")
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertIsNotNone(d.accept_pd_snapshot(b)[1])
+        self.assertNotIn(1, d.requests)
+        d.cancel_pd_receive(b)
+        self.assertIsNotNone(p.publish_pd_snapshot(a))
+        self.assertFalse(p.handoff.senders)
+        a.bootstrap_room += 1
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertIsNotNone(d.accept_pd_snapshot(b)[1])
+        b.bootstrap_room = a.bootstrap_room
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+
+    def test_pd_claim_blocks_cancel_and_rejects_competing_decode(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        p.publish_pd_snapshot(a)
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        ticket, nonce, _ = d.handoff.receivers[d.handoff.key(b)]
+        claim = d.store.claim_handoff(ticket, nonce)
+        self.assertEqual(p.poll_pd_snapshot(a, True), "pending")
+        with self.assertRaises(self.sdk.CommitConflict):
+            p.store.claim_handoff(ticket, "wrong-receiver")
+        claim.abort()
+        next(iter(p.handoff.senders.values())).last_check = 0
+        self.assertEqual(p.poll_pd_snapshot(a, True), "failed")
+        d.cancel_pd_receive(b)
+        with self.assertRaises(self.sdk.CommitConflict):
+            claim.ack()
+        self.assertEqual(d.store.handoff_status(ticket), "aborted")
+
+    def test_pd_cold_private_prompt_with_one_page_ingress_and_lost_ack(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        for req in (a, b):
+            req.skip_radix_cache_insert = True
+            req.origin_input_ids = array("q", range(9))
+            req.kv.kv_allocated_len = 9
+        self.assertEqual(d.prepare_pd_receive(b, 9, allow_prefix=True), 2)
+        self.assertEqual(d.pd_prefix_tokens(b), 8)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        ticket, nonce, _ = d.handoff.receivers[d.handoff.key(b)]
+        claim = d.store.claim_handoff(ticket, nonce)
+        self.assertFalse(claim.metadata["public"])
+        self.assertEqual(len(claim.shards), 10)
+        real_ack = claim.ack
+
+        attempts = 0
+
+        def ack_with_one_lost_response():
+            nonlocal attempts
+            attempts += 1
+            real_ack()
+            if attempts == 1:
+                raise OSError("lost response after commit")
+
+        with patch.object(claim, "ack", side_effect=ack_with_one_lost_response):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+            self.assertNotIn(b.kv.req_pool_idx, d.requests)
+            d.handoff.receipts[d.handoff.key(b)].retry_at = 0
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(attempts, 2)
+        d._apply_plan([(1, 7, 9), (1, 8, 10)], 0)
+        self.assertTrue(torch.equal(d.kv_layers[0][9:11], p.kv_layers[0][7:9]))
+        offer = next(iter(p.handoff.senders.values()))
+        with patch.object(
+            p.store, "handoff_status", side_effect=OSError("offline")
+        ) as status:
+            self.assertEqual(p.poll_pd_snapshot(a, False), "pending")
+            self.assertEqual(p.poll_pd_snapshot(a, False), "pending")
+            self.assertEqual(status.call_count, 1)
+        offer.last_check = 0
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        d.release_request(b)
+
+    def test_pd_cancel_during_unconfirmed_ack_retires_on_later_tick(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        p.publish_pd_snapshot(a)
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        key = d.handoff.key(b)
+        ticket, nonce, _ = d.handoff.receivers[key]
+        claim = d.store.claim_handoff(ticket, nonce)
+        with patch.object(claim, "ack", side_effect=OSError("partition")):
+            for _ in range(3):
+                if key in d.handoff.receipts:
+                    d.handoff.receipts[key].retry_at = 0
+                self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+            d.cancel_pd_receive(b)
+            self.assertFalse(d.requests)
+            d.handoff.detached[key].retry_at = 0
+            d.handoff.reap()
+            self.assertTrue(d.handoff.detached)
+        self.assertEqual(p.poll_pd_snapshot(a, True), "pending")
+        d.handoff.detached[key].retry_at = 0
+        d.handoff.reap()
+        self.assertFalse(d.handoff.detached)
+        self.assertFalse(d.requests)
+        next(iter(p.handoff.senders.values())).last_check = 0
+        self.assertEqual(p.poll_pd_snapshot(a, True), "acked")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_releases_physical_ingress_after_copy(self):
+        c = self.c
+        c.req_to_host_pool[0, :6] = torch.arange(6) + 4
+        c.req_to_host_pool_allocated_len = torch.tensor([6, 0])
+        c.mem_pool_host = Mock()
+        c.mem_pool_host.kv_buffer = {0: c.kv_layers[0].clone()}
+        c.mem_pool_host.allocated_host_indices.side_effect = lambda table, slot, n: (
+            table[slot, :n].clone()
+        )
+        c.admit_request_direct(self.req(0))
+        self.assertEqual(c.preload_rows.tolist(), [4, 5, 6, 7, 8])
+        self.assertEqual(c.req_to_host_pool[0, :5].tolist(), list(range(5)))
+        self.assertEqual(
+            c.mem_pool_host.free.call_args.args[0].tolist(), list(range(4, 10))
+        )
+        self.assertEqual(c.req_to_host_pool_allocated_len.tolist(), [0, 0])
+        c._apply_plan([(0, 3, 11)], 0)
+        self.assertTrue(
+            torch.equal(c.kv_layers[0][11], c.mem_pool_host.kv_buffer[0][7])
+        )
+
+    def test_pd_handoff_with_one_page_of_ingress(self):
+        c = self.c
+        c.publish_finished_prefill(self.req(0))
+        req = self.req(1)
+        c.mem_pool_host = Mock()
+        c.mem_pool_host.available_size.return_value = 2
+        c.mem_pool_host.kv_buffer = {
+            0: torch.tensor([[91, 92, 93], [98, 99, 100]], dtype=torch.uint8)
+        }
+        c.mem_pool_host.allocated_host_indices.side_effect = lambda table, slot, n: (
+            table[slot, :n].clone()
+        )
+        c.req_to_host_pool_allocated_len = torch.tensor([0, 2])
+        c.req_to_token_pool.req_to_token = torch.arange(16).repeat(2, 1)
+        c.req_to_token_pool.req_to_token[1, :5] = torch.arange(6, 11)
+        expected_index = c.index_layers[0][:2].clone()
+        self.assertEqual(c.prepare_pd_receive(req, 5, allow_prefix=True), 2)
+        self.assertEqual(c.pd_prefix_tokens(req), 4)
+        c.req_to_host_pool[1, :2] = torch.arange(2)
+        c.admit_request_direct(req)
+        self.assertTrue(torch.equal(c.index_layers[0][3:5], expected_index))
+        c._apply_plan([(1, 0, 11), (1, 4, 12)], 0)
+        self.assertTrue(torch.equal(c.kv_layers[0][11], c.kv_layers[0][0]))
+        self.assertEqual(c.kv_layers[0][12].tolist(), [91, 92, 93])
+        self.assertEqual(c.mem_pool_host.free.call_args.args[0].tolist(), [0, 1])
+        self.assertEqual(c.pd_prefix_tokens(req), 0)
+        c.release_request(req)
+        self.assertFalse(any(self.client.refcounts.values()))
+
+    def test_pd_pressure_and_abort_release_prefix(self):
+        c = self.c
+        c.publish_finished_prefill(self.req(0))
+        req = self.req(1)
+        c.mem_pool_host = Mock()
+        c.mem_pool_host.available_size.return_value = 0
+        self.assertEqual(c.prepare_pd_receive(req, 5, allow_prefix=True), 2)
+        self.assertEqual(c.pd_prefix_tokens(req), 0)
+        self.assertFalse(any(self.client.refcounts.values()))
+        c.mem_pool_host.available_size.return_value = 2
+        c.prepare_pd_receive(req, 5, allow_prefix=True)
+        c.cancel_pd_receive(req)
+        self.assertFalse(any(self.client.refcounts.values()))
+        self.assertEqual(c.prepare_pd_receive(req, 5, allow_prefix=False), 6)
+
+    def test_hicache_sidecar_and_prefix(self):
+        cache = self.cache
+        cfg = cache.HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=True,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name="synthetic",
+            extra_config={"datasystem": {}, "compatibility_id": "m1"},
+        )
+        with patch.object(self.plugin, "open_store", return_value=self.c.store):
+            plugin = self.plugin.DataSystemStorage(cfg)
+            with self.assertRaisesRegex(ValueError, "rank-local whole-page"):
+                self.plugin.DataSystemStorage(replace(cfg, unified_pool_plans={}))
+        page = torch.arange(3, dtype=torch.uint8)
+        self.assertTrue(plugin.batch_set(["a", "b", "c"], [page, page, page]))
+        plugin.set(plugin._log_key(cache.PoolName.INDEXER, "a"), page)
+        plugin.set(plugin._log_key(cache.PoolName.INDEXER, "c"), page)
+        transfer = SimpleNamespace(
+            name=cache.PoolName.INDEXER, hit_policy=cache.PoolHitPolicy.ALL_PAGES
+        )
+        self.assertEqual(
+            plugin.batch_exists_v2(["a", "b", "c"], [transfer]).kv_hit_pages, 1
+        )
+        self.assertTrue(torch.equal(plugin.batch_get(["a"])[0], page))
+        self.assertIsNone(plugin.get("a", torch.empty(2, dtype=torch.uint8)))
+
+    def test_hicache_v2_restores_scattered_pool_offsets(self):
+        cache = self.cache
+        cfg = cache.HiCacheStorageConfig(
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            True,
+            False,
+            True,
+            "synthetic",
+            extra_config={"datasystem": {}, "compatibility_id": "m1"},
+        )
+        with patch.object(self.plugin, "open_store", return_value=self.c.store):
+            plugin = self.plugin.DataSystemStorage(cfg)
+
+        class Pool:
+            page_size = 2
+
+            def __init__(self, offset):
+                self.data = torch.arange(12, dtype=torch.uint8).reshape(4, 3) + offset
+
+            def get_data_page(self, index, flat=True):
+                return self.data[index]
+
+            def get_dummy_flat_data_page(self):
+                return torch.zeros(3, dtype=torch.uint8)
+
+            def set_from_flat_data_page(self, index, data):
+                self.data[index].copy_(data)
+
+        transfers = []
+        for i, name in enumerate((cache.PoolName.KV, cache.PoolName.INDEXER)):
+            pool = Pool(i * 24)
+            plugin.register_mem_host_pool_v2(pool, name)
+            transfers.append(
+                SimpleNamespace(
+                    name=name, keys=["a", "b"], host_indices=torch.tensor([2, 3, 0, 1])
+                )
+            )
+        expected = {t.name: [True, True] for t in transfers}
+        self.assertEqual(plugin.batch_set_v2(transfers), expected)
+        for t in transfers:
+            t.host_indices = torch.tensor([0, 1, 2, 3])
+        self.assertEqual(plugin.batch_get_v2(transfers), expected)
+        self.assertEqual(
+            plugin.registered_pools[cache.PoolName.KV].data[0].tolist(), [6, 7, 8]
+        )
+        self.assertEqual(
+            plugin.registered_pools[cache.PoolName.INDEXER].data[2].tolist(),
+            [24, 25, 26],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

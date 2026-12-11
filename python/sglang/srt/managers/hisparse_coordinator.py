@@ -587,6 +587,9 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
+    plan_only = False
+    ingress_token_limit = None
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -602,6 +605,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        ingress_tokens: int | None = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -678,6 +682,7 @@ class HiSparseCoordinator:
                     else self.mem_pool_device.host_capacity_tokens,
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
+                    host_token_capacity=ingress_tokens,
                     target_layer_num=self.mem_pool_device.layer_num,
                     host_to_device_ratio=host_to_device_ratio,
                     host_size=0,
@@ -868,6 +873,18 @@ class HiSparseCoordinator:
 
     def set_decode_producer_stream(self, stream) -> None:
         self.decode_producer_stream = stream
+
+    def pd_prefix_tokens(self, req: Req) -> int:
+        return 0
+
+    handoff = None
+
+    def publish_finished_prefill(self, req: Req) -> int | None:
+        """Return the first conflicting public token boundary, if one was found."""
+        return None
+
+    def restore_prefill_prefixes(self, batch: ScheduleBatch):
+        return None
 
     def allocate_spec_scratch(self, req_pool_indices: List[int]) -> None:
         for req_pool_idx in req_pool_indices:
@@ -1488,7 +1505,7 @@ class HiSparseCoordinator:
             if self.is_dsv4_hisparse
             else load_cache_to_device_buffer_mla
         )
-        skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
+        skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io or self.plan_only)
         swap_in_fn(
             top_k_tokens=top_k_result,
             device_buffer_tokens=self.req_device_buffer_tokens[layer_id],

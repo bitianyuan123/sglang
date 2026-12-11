@@ -1740,6 +1740,17 @@ class SchedulerDisaggregationPrefillMixin:
                         self.optimistic_release_and_requeue(req)
                 continue
 
+            coordinator = getattr(self, "hisparse_coordinator", None)
+            if (
+                coordinator is not None
+                and coordinator.handoff is not None
+                and poll in (KVPoll.Success, KVPoll.Failed)
+            ):
+                status = coordinator.poll_pd_snapshot(req, poll == KVPoll.Failed)
+                if status == "pending":
+                    continue
+                if status == "failed":
+                    poll = KVPoll.Failed
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
                 # todo: set Transferring correctly in backend
                 pass
@@ -2269,6 +2280,36 @@ class SchedulerDisaggregationPrefillMixin:
         ledger_state_indices: Optional[List] = None
         state_types = ()
         if last:
+            coordinator = getattr(self, "hisparse_coordinator", None)
+            if coordinator is not None:
+                snapshot = (
+                    coordinator.handoff is not None
+                    and self.transfer_backend
+                    in (TransferBackend.MOONCAKE, TransferBackend.NIXL)
+                    and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+                    and not answered_by_prefill(
+                        req,
+                        disaggregation_mode=self.disaggregation_mode,
+                        transfer_backend=self.transfer_backend,
+                    )
+                )
+                if snapshot:
+                    error = coordinator.publish_pd_snapshot(req)
+                    if error is not None:
+                        prepare_abort(req, error, status_code=HTTPStatus.CONFLICT)
+                        req.disagg_kv_sender.abort()
+                        return
+                    conflict = None
+                else:
+                    conflict = coordinator.publish_finished_prefill(req)
+                if conflict is not None and req.disagg_decode_prefix_len > conflict:
+                    prepare_abort(
+                        req,
+                        "DataSystem prefix content differs from the decode prefix",
+                        status_code=HTTPStatus.CONFLICT,
+                    )
+                    req.disagg_kv_sender.abort()
+                    return
             try:
                 # No decode reads the row of a request prefill answers by
                 # itself. An earlier PP stage can leave aux to the last stage.

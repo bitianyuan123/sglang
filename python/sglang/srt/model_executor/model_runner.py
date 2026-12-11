@@ -1206,7 +1206,17 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
-        self.hisparse_coordinator = HiSparseCoordinator(
+        coordinator = HiSparseCoordinator
+        datasystem = hisparse_cfg.sparse_extra_config.get("datasystem")
+        if datasystem is not None:
+            from sglang.srt.managers.hisparse_datasystem import DataSystemCoordinator
+
+            if not get_exec().graph.disable_cuda_graph:
+                raise ValueError("DataSystem HiSparse requires --disable-cuda-graph")
+            coordinator = functools.partial(
+                DataSystemCoordinator, datasystem=datasystem
+            )
+        self.hisparse_coordinator = coordinator(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             top_k=hisparse_top_k,

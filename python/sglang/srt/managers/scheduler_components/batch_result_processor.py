@@ -571,6 +571,16 @@ class SchedulerBatchResultProcessor:
                             self._maybe_collect_indexer_topk(req)
                         if batch.decoding_reqs and req in batch.decoding_reqs:
                             kv_ops.append(partial(self._prepare_kv_cache_release, req))
+                        elif (
+                            discard_finish_reason is None
+                            and get_memory().enable_hisparse
+                        ):
+                            kv_ops.append(
+                                partial(
+                                    self.hisparse_coordinator.publish_finished_prefill,
+                                    req,
+                                )
+                            )
                         kv_ops.append(
                             partial(
                                 self.request_retirer.release,

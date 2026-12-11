@@ -958,6 +958,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
+        external_prefixes = (
+            self.hisparse_coordinator.restore_prefill_prefixes(self)
+            if self.hisparse_coordinator is not None
+            else None
+        )
         input_ids = [r.get_extend_ids() for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
@@ -1016,9 +1021,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
         # Allocate memory
-        out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
-            self
-        )
+        try:
+            out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = (
+                alloc_for_extend(self, external_prefixes=external_prefixes)
+            )
+        except Exception:
+            if external_prefixes:
+                for req in reqs:
+                    if req.rid in external_prefixes:
+                        self.token_to_kv_pool_allocator.free(external_prefixes[req.rid])
+                        released = len(external_prefixes[req.rid])
+                        req.prefix_len -= released
+                        req.storage_hit_length -= released
+                        req.num_matched_prefix_tokens = req.prefix_len
+            raise
 
         # Set fields
         input_embeds = []

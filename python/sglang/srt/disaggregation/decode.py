@@ -2019,12 +2019,40 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefill_info is not None and prefill_info.stores_to_linker
                 else 0
             )
-            dst_kv_indices = self._pre_alloc(
-                decode_req.req,
-                prefix_indices,
-                prefix_len,
-                total_prefix_len,
+            coordinator = (
+                self.scheduler.hisparse_coordinator
+                if self.scheduler.enable_hisparse
+                else None
             )
+            bounded_ingress = (
+                coordinator is not None and coordinator.ingress_token_limit is not None
+            )
+            if bounded_ingress:
+                required = coordinator.prepare_pd_receive(
+                    decode_req.req,
+                    fill_len,
+                    allow_prefix=self.transfer_backend
+                    in (TransferBackend.MOONCAKE, TransferBackend.NIXL)
+                    and not _is_fake_transfer(decode_req.req),
+                )
+                if required > coordinator.ingress_token_limit:
+                    prepare_abort(
+                        decode_req.req,
+                        f"PD suffix needs {required} ingress slots; configured limit is {coordinator.ingress_token_limit}",
+                        status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    )
+                    continue
+                if required > coordinator.mem_pool_host.available_size():
+                    self.host_pool_blocked = True
+                    break
+            try:
+                dst_kv_indices = self._pre_alloc(
+                    decode_req.req, prefix_indices, prefix_len, total_prefix_len
+                )
+            except Exception:
+                if bounded_ingress:
+                    coordinator.cancel_pd_receive(decode_req.req)
+                raise
             if (
                 self.draft_kv_ring is not None or self.corrector_context is not None
             ) and _is_fake_transfer(decode_req.req):
@@ -2179,6 +2207,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> None:
         page_size = self.token_to_kv_pool_allocator.page_size
         kv_transfer_page_size = page_size
+        if self.scheduler.enable_hisparse:
+            coordinator = self.scheduler.hisparse_coordinator
+            if coordinator.ingress_token_limit is not None:
+                total_prefix_len = coordinator.pd_prefix_tokens(decode_req.req)
         raw_kv_indices = self.req_to_token_pool.req_to_token[
             decode_req.req.kv.req_pool_idx
         ][total_prefix_len:fill_len]
@@ -3203,7 +3235,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 coordinator.req_to_host_pool_allocated_len,
                 req.kv.req_pool_idx,
                 0,
-                coordinator.host_token_len(fill_len),
+                coordinator.host_token_len(fill_len)
+                - coordinator.pd_prefix_tokens(req),
             )
         else:
             kv_loc = self._alloc_for_decode_prealloc(
@@ -3915,7 +3948,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         if not prealloc_queue.allocate_host_staged(decode_req):
                             num_host_staged_landed += 1
                             continue
+                error = None
+                coordinator = getattr(self.scheduler, "hisparse_coordinator", None)
+                if (
+                    coordinator is not None
+                    and coordinator.handoff is not None
+                    and not isinstance(decode_req.req.finished_reason, FINISH_ABORT)
+                ):
+                    ready, error = coordinator.accept_pd_snapshot(decode_req.req)
+                    if not ready:
+                        continue
                 self._commit_transfer_to_req(decode_req)
+                if error is not None:
+                    prepare_abort(
+                        decode_req.req, error, status_code=HTTPStatus.CONFLICT
+                    )
                 # The peer wrote its last byte.
                 end_network_transfer(
                     kv_storage_of(
@@ -4728,6 +4775,13 @@ class SchedulerDisaggregationDecodeMixin:
                     prealloc_deferred = True
                 else:
                     self._preallocate_new_requests()
+            coordinator = getattr(self, "hisparse_coordinator", None)
+            if (
+                coordinator is not None
+                and coordinator.handoff is not None
+                and coordinator.handoff.detached
+            ):
+                coordinator.handoff.reap()
             # The requests whose KV has arrived.
             transferred_reqs = self.disagg_decode_transfer_queue.move_transferred(
                 self.waiting_queue
