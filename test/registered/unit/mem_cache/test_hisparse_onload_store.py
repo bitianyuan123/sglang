@@ -37,10 +37,44 @@ def _load(name: str):
 page_store = _load("page_store")
 swap_plan = _load("swap_plan")
 
-from yr.datasystem.hisparse_onload.contract import Locality, ObjectRef  # noqa: E402
+from yr.datasystem.hisparse_onload.contract import Locality, ObjectRef, Status  # noqa: E402
+from yr.datasystem.hisparse_onload.datasystem_source import DataSystemSource  # noqa: E402
 from yr.datasystem.hisparse_onload.native_backend import NativeBackend  # noqa: E402
 
 PAGE = np.arange(16, dtype=np.uint8)
+
+
+class _Buffer:
+    def __init__(self, data):
+        self.data = data
+
+    def immutable_data(self):
+        return memoryview(self.data)
+
+
+class FakeWorker:
+    """The calls the DataSystem source makes to a worker, with the pages held in memory."""
+
+    def __init__(self, pages=None):
+        self.pages = dict(pages or {})
+        self.reads = 0
+        self.down = False
+
+    def exist(self, keys):
+        if self.down:
+            raise RuntimeError("worker unavailable")
+        return [key in self.pages for key in keys]
+
+    def get_read_only_buffers(self, keys, timeout_ms=0):
+        self.reads += 1
+        return [None if key not in self.pages else _Buffer(self.pages[key]) for key in keys]
+
+    def mset(self, keys, vals, write_mode=None, ttl_second=0, existence_opt=None):
+        if self.down:
+            raise RuntimeError("worker unavailable")
+        for key, val in zip(keys, vals):
+            self.pages.setdefault(key, bytes(val))
+        return []
 
 
 class PageStoreTests(unittest.TestCase):
@@ -80,6 +114,42 @@ class PageStoreTests(unittest.TestCase):
         self.store.fetch = lambda refs: [self.backend.finish_transfer(ref.key, ref.content_version) for ref in refs]
         self.assertTrue(self.store.read("k1", destination))
         np.testing.assert_array_equal(destination, PAGE + 2)
+
+
+class PageStoreSourceTests(unittest.TestCase):
+    """Finished pages live in a worker; the store keeps the working set and asks the worker for the rest."""
+
+    def setUp(self):
+        self.backend = NativeBackend(budget_bytes=1 << 16, external_backing=True)
+        self.worker = FakeWorker({"k9": (PAGE + 9).tobytes()})
+        self.store = page_store.PageStore(self.backend, source=DataSystemSource(self.backend, self.worker))
+
+    def tearDown(self):
+        self.backend.close()
+
+    def test_page_held_only_by_the_worker_is_published_and_read(self):
+        self.assertTrue(self.store.exists("k9"))
+        self.assertEqual(self.store.prefix_length(["k9", "absent"]), 1)
+        destination = np.full(16, 0xEE, dtype=np.uint8)
+        self.assertTrue(self.store.read("k9", destination))
+        np.testing.assert_array_equal(destination, PAGE + 9)
+        self.assertEqual((self.store.version("k9"), self.worker.reads), (1, 1))
+        untouched = np.full(16, 0xEE, dtype=np.uint8)
+        self.assertFalse(self.store.read("absent", untouched))
+        self.assertEqual(untouched.min(), 0xEE)
+
+    def test_written_page_reaches_the_worker_first_and_is_read_back_after_eviction(self):
+        self.assertTrue(self.store.write("k5", PAGE + 5))
+        self.assertEqual(self.worker.pages["k5"], (PAGE + 5).tobytes())
+        self.assertEqual(self.backend.evict("k5"), Status.OK)
+        destination = np.full(16, 0xEE, dtype=np.uint8)
+        self.assertTrue(self.store.read("k5", destination))
+        np.testing.assert_array_equal(destination, PAGE + 5)
+        self.assertEqual(self.worker.reads, 1)
+        self.worker.down = True
+        self.assertFalse(self.store.write("k6", PAGE + 6))
+        self.assertFalse(self.store.exists("k6"))
+        self.assertEqual(self.backend.resolve(["k6"])[0].manifest_version, -1)
 
 
 class SplitMissPlanTests(unittest.TestCase):

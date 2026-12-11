@@ -12,7 +12,10 @@ Load it without registering a built-in name::
 Extra keys: ``datasystem_budget_mib`` bounds the local DataSystem window (default 1024);
 ``datasystem_step_budget_mib`` bounds the bytes fetched for one lookup or read batch (default 64);
 ``datasystem_library`` names the native library when it is not the installed one;
-``datasystem_fetch`` is the qualified name of a callable that completes pending remote transfers.
+``datasystem_fetch`` is the qualified name of a callable that completes pending remote transfers;
+``datasystem_worker`` is ``host:port`` of a worker that holds the finished pages of every host. With it
+the local window keeps only the working set: a page is written to the worker before it is published
+here, and a page that is not in the window is read from the worker when it is next needed.
 
 A page is one object published under its storage key. The generic page functions read and write whole
 pages through the host pool's flat page views, so every host layout SGLang already supports stays valid.
@@ -48,6 +51,13 @@ def _load_callable(qualname: str):
     return getattr(importlib.import_module(module_path), name)
 
 
+def _worker_source(backend, address: str):
+    from yr.datasystem.hisparse_onload.datasystem_source import DataSystemSource
+
+    host, port = address.rsplit(":", 1)
+    return DataSystemSource.connect(backend, host, int(port))
+
+
 def _bytes(tensor: torch.Tensor):
     return tensor.contiguous().view(torch.uint8).reshape(-1).numpy()
 
@@ -58,12 +68,17 @@ class DataSystemHiCacheStorage(HiCacheStorage):
 
         extra = storage_config.extra_config or {}
         fetch_name = extra.get("datasystem_fetch")
+        worker = extra.get("datasystem_worker")
+        backend = NativeBackend(library=extra.get("datasystem_library"),
+                                budget_bytes=int(extra.get("datasystem_budget_mib", 1024)) << 20,
+                                external_backing=worker is not None)
+        source = None if worker is None else _worker_source(backend, worker)
         self.store = PageStore(
-            NativeBackend(library=extra.get("datasystem_library"),
-                          budget_bytes=int(extra.get("datasystem_budget_mib", 1024)) << 20),
+            backend,
             compatibility_id=storage_config.model_name or "sglang",
             byte_budget=int(extra.get("datasystem_step_budget_mib", 64)) << 20,
             fetch=None if fetch_name is None else _load_callable(fetch_name),
+            source=source,
         )
         self._io_lock = threading.Lock()
         # Which object each host page last read or wrote: the map a row-level swap-in starts from.
