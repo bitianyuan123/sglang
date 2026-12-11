@@ -12,6 +12,7 @@ import os
 import secrets
 import unittest
 from array import array
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -833,7 +834,10 @@ class TestHiSparseUnit(unittest.TestCase):
         os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
     )
     def test_datasystem_remote_rows(self):
-        coordinator = self._datasystem_coordinator()
+        config = json.loads(os.environ["SGLANG_TEST_HISPARSE_DATASYSTEM"])
+        mode = config.get("rh2d_mode", "staged")
+        with unittest.mock.patch.dict(os.environ, HISPARSE_PROFILE="1"):
+            coordinator = self._datasystem_coordinator()
         self.coordinator = coordinator
         length = DEVICE_BUFFER_SIZE + 2 * self.page_size + 1
 
@@ -890,21 +894,33 @@ class TestHiSparseUnit(unittest.TestCase):
             ].tolist()
         )
         cold = next(pos for pos in range(length - 1) if pos not in resident)
-        with unittest.mock.patch.object(
-            coordinator.store, "acquire_read", wraps=coordinator.store.acquire_read
-        ) as reads:
-            coordinator.swap_in_selected_pages(slots, lengths, top[None], 0)
-            reads.assert_not_called()
-            mixed = top.clone()
-            mixed[0] = cold
-            self._check_datasystem_dsa_decode(
-                coordinator, slots, lengths, mixed, reference[0]
-            )
-            self.assertEqual(coordinator._miss_count[0].item(), 1)
-            self.assertGreater(reads.call_count, 0)
-            dst = coordinator.top_k_device_locs_buffer[0, :TOP_K].long()
-            actual = self.device_pool.kv_buffer[0][dst]
-            self.assertTrue(torch.equal(actual.cpu(), reference[0, mixed.cpu().long()]))
+        before = coordinator.transfer.stats()
+        coordinator.swap_in_selected_pages(slots, lengths, top[None], 0)
+        self.assertEqual(coordinator.transfer.stats(), before)
+        mixed = top.clone()
+        mixed[0] = cold
+        self._check_datasystem_dsa_decode(
+            coordinator, slots, lengths, mixed, reference[0]
+        )
+        self.assertEqual(coordinator._miss_count[0].item(), 1)
+        delta = Counter(coordinator.transfer.stats())
+        delta.subtract(before)
+        self.assertEqual(delta["read_pages"], 1)
+        self.assertEqual(delta["read_selected_bytes"], coordinator.item_size_bytes)
+        direct = delta["read_rh2d_pages"]
+        staged = sum(
+            delta[f"read_{path}_pages"] for path in ("staging", "mapped", "host")
+        )
+        self.assertEqual(direct + staged, 1)
+        if mode == "required":
+            self.assertEqual(direct, 1)
+        elif mode == "staged":
+            self.assertEqual(staged, 1)
+        if getattr(coordinator.transfer, "rh2d_mode", "staged") == "auto":
+            self.assertEqual(delta["read_rh2d_fallback_pages"], staged)
+        dst = coordinator.top_k_device_locs_buffer[0, :TOP_K].long()
+        actual = self.device_pool.kv_buffer[0][dst]
+        self.assertTrue(torch.equal(actual.cpu(), reference[0, mixed.cpu().long()]))
         self._cleanup_req(first, logical)
 
         second = self._datasystem_req("synthetic-b", length)
