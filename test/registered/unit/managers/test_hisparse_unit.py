@@ -854,8 +854,8 @@ class TestHiSparseUnit(unittest.TestCase):
         move([first], KeyedReqList(ListKind.PREFILL_LAUNCHED))
         coordinator.admit_request_into_staging(first)
         get_device_module().synchronize()
-        first_page = coordinator._prefix_keys(first, length)[0]
-        manifest = coordinator.store.retain(first_page)
+        page_keys = coordinator._prefix_keys(first, length)
+        manifest = coordinator.store.retain(page_keys[0])
         try:
             expected_owner = os.environ.get("SGLANG_TEST_HISPARSE_OWNER_ID")
             if expected_owner:
@@ -924,6 +924,12 @@ class TestHiSparseUnit(unittest.TestCase):
             self.assertTrue((tensor[index_pages] == layer + 17).all().item())
             actual = self.device_pool.kv_buffer[layer][phys[:4].long()]
             self.assertTrue(torch.equal(actual.cpu(), reference[layer, :4]))
+        ops = []
+        manifests = coordinator.store.resolve(page_keys)
+        for key, shards in zip(page_keys, manifests, strict=True):
+            ops.append(coordinator.store.prefix_candidate(key).publish_op_id)
+            ops.extend(ref.op_id for ref in shards.values())
+        coordinator.store.purge_offline(ops)
 
     @unittest.skipUnless(
         os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
