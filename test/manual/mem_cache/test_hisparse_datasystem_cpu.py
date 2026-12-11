@@ -390,6 +390,55 @@ class TestHostOnload(unittest.TestCase):
         c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
         self.assertEqual(b.prefix_len, 2)
 
+    def fail_next_retain(self, missing):
+        increase = self.client.increase_refs
+        injected = False
+
+        def acquire(keys):
+            nonlocal injected
+            if not injected and missing in keys:
+                injected = True
+                increase([key for key in keys if key != missing])
+                return [missing]
+            return increase(keys)
+
+        return patch.object(self.client, "increase_refs", side_effect=acquire)
+
+    def test_partial_retain_truncates_only_one_request(self):
+        c = self.c
+        a, b = self.req(0), self.req(1)
+        c.publish_finished_prefill(a)
+        _, second = c.store.resolve(c._prefix_keys(a, 5))
+        c.token_to_kv_pool_allocator.alloc_extend.side_effect = [
+            torch.arange(6, 8),
+            torch.arange(8, 12),
+        ]
+        with self.fail_next_retain(second["index0"].key):
+            restored = c.restore_prefill_prefixes(SimpleNamespace(reqs=[a, b]))
+        self.assertEqual((a.prefix_len, a.storage_hit_length), (2, 2))
+        self.assertEqual((b.prefix_len, b.storage_hit_length), (4, 4))
+        self.assertEqual(restored[a.rid].tolist(), [6, 7])
+        self.assertEqual(restored[b.rid].tolist(), [8, 9, 10, 11])
+        torch.testing.assert_close(c.kv_layers[0][6:8], c.kv_layers[0][:2])
+        torch.testing.assert_close(c.kv_layers[0][8:12], c.kv_layers[0][:4])
+        torch.testing.assert_close(c.index_layers[0][3:4], c.index_layers[0][:1])
+        torch.testing.assert_close(c.index_layers[0][4:6], c.index_layers[0][:2])
+        self.assertFalse(any(self.client.refcounts.values()))
+
+    def test_writer_keeps_private_rows_after_partial_retain(self):
+        c, req = self.c, self.req(0)
+        c.publish_finished_prefill(req)
+        _, second = c.store.resolve(c._prefix_keys(req, 5))
+        with self.fail_next_retain(second["index0"].key):
+            c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        state = c.requests[0]
+        self.assertEqual(len(state.holds), 1)
+        self.assertIs(state.pages[0, 0][0], c.transfer)
+        self.assertIs(state.pages[0, 1][0], state.transfer)
+        c._apply_plan([(0, 2, 9), (0, 3, 10)], 0)
+        torch.testing.assert_close(c.kv_layers[0][9:11], c.kv_layers[0][2:4])
+
     def test_capacity_truncates_on_page_boundary(self):
         c = self.c
         c.admit_request_into_staging(self.req(0))

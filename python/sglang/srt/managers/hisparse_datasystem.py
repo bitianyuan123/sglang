@@ -443,15 +443,19 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     tensors, pairs, logical_rows[consumed : consumed + count]
                 )
                 shards = self._publish_page(op_id, published[page], parts)
+                if shards is not None and state.owner is not None:
+                    try:
+                        hold = self.store.retain(op_id)
+                    except KeyError:
+                        shards = None
+                    else:
+                        state.holds.append(hold)
+                        shards = hold
                 if shards is None:
                     if state.owner is None:
                         return page * self.page_size
                     keys = ()
                     continue
-                if state.owner is not None:
-                    hold = self.store.retain(op_id)
-                    state.holds.append(hold)
-                    shards = hold
             else:
                 shards = {}
                 for layer in self.kv_layers:

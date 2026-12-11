@@ -798,6 +798,37 @@ class TestHiSparseUnit(unittest.TestCase):
         req.extend_end = length
         return req
 
+    def _check_datasystem_dsa_decode(
+        self, coordinator, slots, lengths, tokens, reference
+    ):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        backend.dsa_decode_impl = "triton"
+        backend.dsa_index_kpool = 1
+        backend.hisparse_coordinator = coordinator
+        backend.token_to_kv_pool = self.device_pool
+        backend._triton_sparse_mla_workspaces = {}
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=16,
+            head_dim=KV_CACHE_DIM,
+            v_head_dim=KV_LORA_RANK,
+            scaling=KV_CACHE_DIM**-0.5,
+            is_cross_attention=False,
+        )
+        batch = SimpleNamespace(req_pool_indices=slots, seq_lens=lengths)
+        q = torch.linspace(-0.5, 0.5, layer.tp_q_head_num, device=DEVICE)
+        q = q.to(torch.bfloat16).view(1, -1, 1).expand(1, -1, layer.head_dim)
+        output = backend.forward_decode(
+            q, None, None, layer, batch, save_kv_cache=False, topk_indices=tokens[None]
+        )
+        rows = reference[tokens.cpu().long()].reshape(-1, layer.head_dim).float()
+        scores = (q.cpu().float() @ rows.T) * layer.scaling
+        expected = scores.softmax(dim=-1) @ rows[:, : layer.v_head_dim]
+        self.assertEqual(output.shape, (1, layer.tp_q_head_num, layer.v_head_dim))
+        torch.testing.assert_close(output.float().cpu(), expected, atol=0.003, rtol=0.01)
+
     @unittest.skipUnless(
         os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
     )
@@ -807,9 +838,16 @@ class TestHiSparseUnit(unittest.TestCase):
         length = DEVICE_BUFFER_SIZE + 2 * self.page_size + 1
 
         first = self._datasystem_req("synthetic-a", length)
+        first.cache_salt = secrets.token_hex(16)
         self._alloc_req_slot(first)
         logical = self._alloc_kv(first, length)
-        self._write_device_patterns(logical, length)
+        reference = torch.randn(
+            LAYER_NUM, length, 1, KV_CACHE_DIM,
+            generator=torch.Generator().manual_seed(17),
+        ).to(torch.bfloat16)
+        physical = self.allocator.full_to_hisparse_device_index_mapping[logical]
+        for layer in range(LAYER_NUM):
+            self.device_pool.kv_buffer[layer][physical] = reference[layer].to(DEVICE)
         for layer, tensor in coordinator.index_layers.items():
             tensor.fill_(layer + 17)
 
@@ -841,7 +879,10 @@ class TestHiSparseUnit(unittest.TestCase):
         coordinator.num_real_reqs.fill_(1)
         for layer in range(LAYER_NUM):
             dst = coordinator.swap_in_selected_pages(slots, lengths, top[None], layer)
-            self._assert_kv_correct(dst[0], top, layer, TOP_K)
+            actual = self.device_pool.kv_buffer[layer][dst[0, :TOP_K].long()]
+            self.assertTrue(
+                torch.equal(actual.cpu(), reference[layer, top.cpu().long()])
+            )
         # All selected rows now reside in Hot. One change must fetch only that row.
         resident = set(
             coordinator.req_device_buffer_tokens[
@@ -856,13 +897,18 @@ class TestHiSparseUnit(unittest.TestCase):
             reads.assert_not_called()
             mixed = top.clone()
             mixed[0] = cold
-            dst = coordinator.swap_in_selected_pages(slots, lengths, mixed[None], 0)
+            self._check_datasystem_dsa_decode(
+                coordinator, slots, lengths, mixed, reference[0]
+            )
             self.assertEqual(coordinator._miss_count[0].item(), 1)
             self.assertGreater(reads.call_count, 0)
-            self._assert_kv_correct(dst[0], mixed, 0, TOP_K)
+            dst = coordinator.top_k_device_locs_buffer[0, :TOP_K].long()
+            actual = self.device_pool.kv_buffer[0][dst]
+            self.assertTrue(torch.equal(actual.cpu(), reference[0, mixed.cpu().long()]))
         self._cleanup_req(first, logical)
 
         second = self._datasystem_req("synthetic-b", length)
+        second.cache_salt = first.cache_salt
         for tensor in coordinator.index_layers.values():
             tensor.zero_()
         imported = coordinator.restore_prefill_prefixes(SimpleNamespace(reqs=[second]))[
@@ -876,7 +922,8 @@ class TestHiSparseUnit(unittest.TestCase):
         for layer, tensor in coordinator.index_layers.items():
             index_pages = imported[:: self.page_size] // self.page_size
             self.assertTrue((tensor[index_pages] == layer + 17).all().item())
-            self._assert_kv_correct(phys[:4], torch.arange(4), layer, 4)
+            actual = self.device_pool.kv_buffer[layer][phys[:4].long()]
+            self.assertTrue(torch.equal(actual.cpu(), reference[layer, :4]))
 
     @unittest.skipUnless(
         os.environ.get("SGLANG_TEST_HISPARSE_DATASYSTEM"), "requires DataSystem workers"
