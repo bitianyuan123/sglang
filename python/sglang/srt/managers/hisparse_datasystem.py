@@ -53,6 +53,7 @@ def requires_healthy_device(method):
 class _RequestPages:
     owner: object
     transfer: PageTransfer
+    request_id: str
     pages: dict = field(default_factory=dict)
     length: int = 0
     pd_prefix_len: int = 0
@@ -224,9 +225,16 @@ class DataSystemCoordinator(HiSparseCoordinator):
             size = tensor.stride(0) * tensor.element_size()
             yield f"index{layer}", tensor, RowLayout.linear(1, size), page, size
 
-    def _restore_index(self, shards, logical_rows):
+    def _restore_index(self, shards, logical_rows, request_id):
         for name, tensor, layout, source, _ in self._index_parts(logical_rows):
-            self.transfer.gather(shards[name], tensor, layout, layout, [(0, source)])
+            self.transfer.gather(
+                shards[name],
+                tensor,
+                layout,
+                layout,
+                [(0, source)],
+                request_id=request_id,
+            )
 
     def _page_parts(self, tensors, pairs, logical_rows):
         size = self.page_size * self.item_size_bytes
@@ -348,13 +356,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 not previous or self._history_matches(req, keys[:previous])
             ):
                 try:
-                    return self._restore_pages(complete)
+                    return self._restore_pages(complete, req.rid)
                 except DrainError:
                     self._undrained_holds.append(holds.pop_all())
                     raise
         return None
 
-    def _restore_pages(self, complete):
+    def _restore_pages(self, complete, request_id):
         length = len(complete) * self.page_size
         zero = torch.tensor([0], dtype=torch.int64)
         size = torch.tensor([length], dtype=torch.int64)
@@ -375,7 +383,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             logical = locations.tolist()
             for i, shards in enumerate(complete):
                 span = slice(i * self.page_size, (i + 1) * self.page_size)
-                self._restore_index(shards, logical[span])
+                self._restore_index(shards, logical[span], request_id)
                 pairs = list(enumerate(physical[span]))
                 for layer, tensor in self.kv_layers.items():
                     self.transfer.gather(
@@ -384,6 +392,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                         self.row_layout,
                         self.row_layout,
                         pairs,
+                        request_id=request_id,
                     )
         except DrainError:
             raise
@@ -479,22 +488,22 @@ class DataSystemCoordinator(HiSparseCoordinator):
             consumed += count
         state.length += length
 
-    def _new_state(self):
+    def _new_state(self, request_id):
         owner = self.store.private_request()
-        return _RequestPages(owner, self.transfer.for_store(owner.store))
+        return _RequestPages(owner, self.transfer.for_store(owner.store), request_id)
 
     def _admit(self, req, rows, tensors, logical_rows):
         slot = req.kv.req_pool_idx
         if slot in self.requests:
             raise RuntimeError("HiSparse request slot is still occupied")
-        state = self._new_state()
+        state = self._new_state(req.rid)
         state.holds = self._pd_prefixes.pop(req.rid, [])
         state.pd_prefix_len = state.length = len(state.holds) * self.page_size
         try:
             keys = self._prefix_keys(req, len(logical_rows))
             for page, hold in enumerate(state.holds):
                 span = slice(page * self.page_size, (page + 1) * self.page_size)
-                self._restore_index(hold, logical_rows[span])
+                self._restore_index(hold, logical_rows[span], req.rid)
                 for layer in self.kv_layers:
                     state.pages[layer, page] = self.transfer, hold[f"kv{layer}"]
             self._write_rows(
@@ -559,7 +568,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             logical
         )
         return self._write_rows(
-            _RequestPages(None, self.transfer),
+            _RequestPages(None, self.transfer, req.rid),
             0,
             physical.cpu(),
             self.kv_layers,
@@ -662,7 +671,12 @@ class DataSystemCoordinator(HiSparseCoordinator):
         for (slot, page), pairs in groups.items():
             transfer, ref = self.requests[slot].pages[layer, page]
             transfer.gather(
-                ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs
+                ref,
+                self.kv_layers[layer],
+                self.row_layout,
+                self.row_layout,
+                pairs,
+                request_id=self.requests[slot].request_id,
             )
 
     @requires_healthy_device

@@ -477,6 +477,49 @@ class TestHostOnload(unittest.TestCase):
                 torch.testing.assert_close(c.kv_layers[0][result[0].long()], expected)
                 self.assertEqual(reads.call_count, 1)
 
+    def test_mixed_batch_routes_public_and_private_misses_by_request_id(self):
+        c = self.c
+        for slot, rid in enumerate(("alpha", "beta")):
+            req = self.req(slot)
+            req.rid = rid
+            c.admit_request_into_staging(req)
+            self.addCleanup(c.release_request, req)
+
+        hot = torch.tensor([[9, 10], [11, 12]], dtype=torch.int32)
+        selected = torch.tensor([[1, 4], [1, 4]])
+        expected = c.kv_layers[0][selected].clone()
+
+        def plan(slots, lengths, top, layer, *, record_plan):
+            self.assertTrue(record_plan)
+            c._miss_src.copy_(top)
+            c._miss_dst.copy_(hot)
+            c._miss_count.fill_(2)
+            return hot
+
+        with (
+            patch.object(CPUKernel, "_run_swap_in_kernel", side_effect=plan),
+            patch.object(
+                PageTransfer, "gather", autospec=True, side_effect=PageTransfer.gather
+            ) as gather,
+        ):
+            for slots, expected_ids in (
+                ([0, 1], ["alpha", "beta"]),
+                ([1, 0], ["beta", "alpha"]),
+            ):
+                gather.reset_mock()
+                c.kv_layers[0][9:13].fill_(255)
+                result = c.swap_in_selected_pages(
+                    torch.tensor(slots), torch.tensor([5, 5]), selected, 0
+                )
+                torch.testing.assert_close(c.kv_layers[0][result.long()], expected)
+                self.assertEqual(
+                    [
+                        (call.kwargs["request_id"], call.args[0] is c.transfer)
+                        for call in gather.call_args_list
+                    ],
+                    [(rid, public) for rid in expected_ids for public in (True, False)],
+                )
+
     def test_planned_failure_invalidates_residency(self):
         c = self.c
         c.admit_request_into_staging(self.req(0))

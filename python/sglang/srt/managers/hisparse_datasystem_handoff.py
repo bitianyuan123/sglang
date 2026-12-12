@@ -130,7 +130,7 @@ class DataSystemPDHandoff:
         physical = c.mem_pool_device.translate_loc_from_full_to_hisparse_device(logical)
         logical = logical.tolist()
         keys = c._prefix_keys(req, length)
-        state = c._new_state()
+        state = c._new_state(req.rid)
         try:
             c._write_rows(
                 state,
@@ -325,7 +325,7 @@ class DataSystemPDHandoff:
             return False, None
         claim = receipt.claim
         try:
-            state = receipt.state = c._new_state()
+            state = receipt.state = c._new_state(req.rid)
             length = req.kv.kv_allocated_len
             keys = claim.metadata["public"]
             if (
@@ -350,7 +350,7 @@ class DataSystemPDHandoff:
                 raise KeyError("missing DataSystem snapshot dependency")
             for page, hold in enumerate(state.holds):
                 start = page * c.page_size
-                c._restore_index(hold, logical[start : start + c.page_size])
+                c._restore_index(hold, logical[start : start + c.page_size], req.rid)
                 for layer in c.kv_layers:
                     state.pages[layer, page] = c.transfer, hold[f"kv{layer}"]
             transfer = c.transfer.for_store(claim.store)
@@ -374,7 +374,9 @@ class DataSystemPDHandoff:
                     ref = claim.shards[f"{page}/index{layer}"]
                     if ref.size != layout.page_bytes:
                         raise ValueError("incompatible private indexer page")
-                    transfer.gather(ref, tensor, layout, layout, pairs)
+                    transfer.gather(
+                        ref, tensor, layout, layout, pairs, request_id=req.rid
+                    )
             state.length = state.pd_prefix_len = length
             state.handoff_key = self.key(req)
         except DrainError:
