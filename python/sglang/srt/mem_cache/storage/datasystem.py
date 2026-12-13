@@ -33,7 +33,9 @@ class DataSystemStorage(HiCachePageStorage):
             raise ValueError(
                 "DataSystem HiCache supports rank-local whole-page storage"
             )
-        self.store = open_store(extra["datasystem"], require_prefix_candidate=True)
+        self.store = open_store(
+            extra["datasystem"], require_prefix_candidate=True, host_only=True
+        )
         self.domain = (
             "sglang-hicache-v1",
             compatibility_id,
