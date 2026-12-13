@@ -20,6 +20,7 @@ from hisparse_onload import (
     open_store,
     write_blocks,
 )
+from hisparse_onload.batch_groups import gather_scoped
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
     HiSparseCoordinator,
@@ -225,16 +226,28 @@ class DataSystemCoordinator(HiSparseCoordinator):
             size = tensor.stride(0) * tensor.element_size()
             yield f"index{layer}", tensor, RowLayout.linear(1, size), page, size
 
-    def _restore_index(self, shards, logical_rows, request_id):
+    def _index_reads(self, shards, logical_rows):
         for name, tensor, layout, source, _ in self._index_parts(logical_rows):
-            self.transfer.gather(
-                shards[name],
-                tensor,
-                layout,
-                layout,
-                [(0, source)],
-                request_id=request_id,
-            )
+            yield shards[name], tensor, layout, layout, [(0, source)]
+
+    def _restore_index(self, shards, logical_rows, request_id):
+        self.transfer.gather_batch(
+            self._index_reads(shards, logical_rows), request_id=request_id
+        )
+
+    def _prefix_reads(self, complete, logical, physical):
+        for i, shards in enumerate(complete):
+            span = slice(i * self.page_size, (i + 1) * self.page_size)
+            yield from self._index_reads(shards, logical[span])
+            pairs = list(enumerate(physical[span]))
+            for layer, tensor in self.kv_layers.items():
+                yield (
+                    shards[f"kv{layer}"],
+                    tensor,
+                    self.row_layout,
+                    self.row_layout,
+                    pairs,
+                )
 
     def _page_parts(self, tensors, pairs, logical_rows):
         size = self.page_size * self.item_size_bytes
@@ -381,19 +394,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 locations
             ).tolist()
             logical = locations.tolist()
-            for i, shards in enumerate(complete):
-                span = slice(i * self.page_size, (i + 1) * self.page_size)
-                self._restore_index(shards, logical[span], request_id)
-                pairs = list(enumerate(physical[span]))
-                for layer, tensor in self.kv_layers.items():
-                    self.transfer.gather(
-                        shards[f"kv{layer}"],
-                        tensor,
-                        self.row_layout,
-                        self.row_layout,
-                        pairs,
-                        request_id=request_id,
-                    )
+            self.transfer.gather_batch(
+                self._prefix_reads(complete, logical, physical), request_id=request_id
+            )
         except DrainError:
             raise
         except KeyError:
@@ -668,16 +671,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 raise ValueError("HiSparse miss points outside committed request rows")
             page, offset = divmod(source, self.page_size)
             groups[slot, page].append((offset, target))
+        reads = []
         for (slot, page), pairs in groups.items():
-            transfer, ref = self.requests[slot].pages[layer, page]
-            transfer.gather(
-                ref,
-                self.kv_layers[layer],
-                self.row_layout,
-                self.row_layout,
-                pairs,
-                request_id=self.requests[slot].request_id,
-            )
+            state = self.requests[slot]
+            transfer, ref = state.pages[layer, page]
+            item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
+            reads.append((transfer, state.request_id, item))
+        gather_scoped(reads)
 
     @requires_healthy_device
     def _run_swap_in_kernel(

@@ -15,7 +15,6 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import torch
-
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
 from hisparse_onload.testing import NativeKVFixture, load_test_sdk
 
@@ -447,6 +446,25 @@ class TestHostOnload(unittest.TestCase):
         c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
         self.assertEqual(b.prefix_len, 2)
 
+    def test_two_public_misses_share_one_native_get(self):
+        c = self.c
+        req = self.req(0)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        expected = c.kv_layers[0][[0, 3]].clone()
+        with (
+            patch.dict(os.environ, {"HISPARSE_BATCH_ACQUIRE": "1"}),
+            patch.object(
+                self.client,
+                "get_read_only_buffers",
+                wraps=self.client.get_read_only_buffers,
+            ) as get,
+        ):
+            c._apply_plan([(0, 0, 9), (0, 3, 10)], 0)
+        self.assertEqual([len(call.args[0]) for call in get.call_args_list], [2])
+        torch.testing.assert_close(c.kv_layers[0][[9, 10]], expected)
+        self.assertEqual(c.store.window_used, 0)
+
     def test_same_step_only_materializes_recorded_misses(self):
         c = self.c
         req = self.req(0)
@@ -523,7 +541,7 @@ class TestHostOnload(unittest.TestCase):
     def test_planned_failure_invalidates_residency(self):
         c = self.c
         c.admit_request_into_staging(self.req(0))
-        c.transfer.gather = Mock(side_effect=ValueError("truncated read"))
+        c.transfer.gather_batch = Mock(side_effect=ValueError("truncated read"))
         with self.assertRaisesRegex(ValueError, "truncated"):
             c.swap_in_selected_pages(
                 torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
@@ -549,7 +567,7 @@ class TestHostOnload(unittest.TestCase):
         self.assertTrue(
             torch.equal(c.kv_layers[1][dst[0].long()], c.kv_layers[1][[0, 2]])
         )
-        c.transfer.gather = Mock(side_effect=ValueError("bad data"))
+        c.transfer.gather_batch = Mock(side_effect=ValueError("bad data"))
         with self.assertRaises(ValueError):
             c.swap_in_selected_pages(*inputs, 0)
         with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
@@ -559,7 +577,7 @@ class TestHostOnload(unittest.TestCase):
         c = self.c
         req = self.req(0)
         c.admit_request_into_staging(req)
-        c.transfer.gather = Mock(side_effect=DrainError("no acknowledgement"))
+        c.transfer.gather_batch = Mock(side_effect=DrainError("no acknowledgement"))
         inputs = torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
         with self.assertRaises(DrainError):
             c.swap_in_selected_pages(*inputs)
@@ -573,7 +591,9 @@ class TestHostOnload(unittest.TestCase):
         c = self.c
         a = self.req(0)
         c.admit_request_into_staging(a)
-        c.transfer.gather = Mock(side_effect=DrainError("no device acknowledgement"))
+        c.transfer.gather_batch = Mock(
+            side_effect=DrainError("no device acknowledgement")
+        )
         with self.assertRaises(DrainError):
             c.restore_prefill_prefixes(SimpleNamespace(reqs=[self.req(1)]))
         c.token_to_kv_pool_allocator.free.assert_not_called()
