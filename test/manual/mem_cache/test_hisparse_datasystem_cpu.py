@@ -9,7 +9,7 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -194,6 +194,27 @@ class TestHostOnload(unittest.TestCase):
                 op_ids.append(store.prefix_candidate(key).publish_op_id)
                 op_ids.extend(ref.op_id for ref in shards.values())
         store.purge_offline(op_ids)
+
+    def test_repeated_decode_uses_bounded_host_cache(self):
+        from hisparse_onload.host_cache import HostPageCache
+
+        c, req = self.c, self.req(0)
+        c.compatibility_id = None
+        cache = HostPageCache(24, pin_memory=False)
+        self.addCleanup(cache.close)
+        c.transfer = PageTransfer(c.store, host_cache=cache, admission_hits=1, profile=True)
+        c.admit_request_into_staging(req)
+        self.addCleanup(lambda: c.release_request(req) if 0 in c.requests else None)
+        indices = torch.tensor([0])
+        length = torch.tensor([5])
+        selected = torch.tensor([[1, 3]])
+        expected = c.kv_layers[0][[1, 3]].clone()
+        for _ in range(2):
+            locs = c.swap_in_selected_pages(indices, length, selected, 0)[0].long()
+            self.assertTrue(torch.equal(c.kv_layers[0][locs], expected))
+        self.assertGreaterEqual(c.transfer.stats().get("read_host_cache_pages", 0), 2)
+        c.release_request(req)
+        self.assertEqual(cache.stats()["resident_bytes"], 0)
 
     def test_prefill_prefix_decode_and_release(self):
         c = self.c
@@ -423,6 +444,54 @@ class TestHostOnload(unittest.TestCase):
         torch.testing.assert_close(c.index_layers[0][3:4], c.index_layers[0][:1])
         torch.testing.assert_close(c.index_layers[0][4:6], c.index_layers[0][:2])
         self.assertFalse(any(self.client.refcounts.values()))
+
+    def test_decode_replaces_tail_with_prefetch_in_flight(self):
+        from hisparse_onload.host_cache import HostPageCache
+
+        cache = HostPageCache(32, pin_memory=False)
+        self.addCleanup(cache.close)
+        c = self.c
+        c.transfer = PageTransfer(c.store, host_cache=cache, admission_hits=1, profile=True)
+        state = c._new_state("decode")
+        c._write_rows(state, 0, [0, 1, 2], c.kv_layers)
+        history, tail = state.pages[0, 0][1], state.pages[0, 1][1]
+        target = bytearray(6)
+        state.transfer.gather(history, target, c.row_layout, c.row_layout, [(0, 0)])
+        copying, allow, retiring = Event(), Event(), Event()
+        copy, discard = cache._copy, state.transfer.discard_ref
+
+        def blocked_copy(page, source):
+            copying.set()
+            if not allow.wait(5):
+                raise TimeoutError("prefetch was not released")
+            copy(page, source)
+
+        def retire(ref, remove):
+            retiring.set()
+            discard(ref, remove)
+
+        with (patch.object(cache, "_copy", side_effect=blocked_copy),
+              patch.object(state.transfer, "discard_ref", side_effect=retire),
+              ThreadPoolExecutor(1) as worker):
+            self.assertEqual(state.transfer.prefetch([tail]), 1)
+            self.assertTrue(copying.wait(5))
+            append = worker.submit(c._write_rows, state, 3, [3], c.kv_layers)
+            try:
+                self.assertTrue(retiring.wait(5))
+                self.assertFalse(append.done())
+            finally:
+                allow.set()
+            append.result(timeout=5)
+
+        self.assertEqual(state.length, 4)
+        with self.assertRaises(KeyError):
+            state.transfer.gather(tail, target, c.row_layout, c.row_layout, [(0, 0)])
+        state.transfer.gather(history, target, c.row_layout, c.row_layout, [(0, 0)])
+        self.assertEqual(state.transfer.stats().get("host_cache_hit_pages"), 1)
+        successor = state.pages[0, 1][1]
+        state.transfer.gather(successor, target, c.row_layout, c.row_layout, [(0, 0), (1, 1)])
+        self.assertEqual(target, bytes(c.kv_layers[0][2:4].flatten().tolist()))
+        state.close()
 
     def test_writer_keeps_private_rows_after_partial_retain(self):
         c, req = self.c, self.req(0)

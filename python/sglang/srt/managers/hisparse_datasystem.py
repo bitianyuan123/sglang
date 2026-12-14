@@ -63,6 +63,8 @@ class _RequestPages:
     direct_ready: bool = False
 
     def close(self):
+        if getattr(self.transfer, "host_cache", None) is not None:
+            self.transfer.discard_host_cache()
         self.owner.close()
         self.release_holds()
 
@@ -485,9 +487,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
             for layer in self.kv_layers:
                 previous = state.pages.get((layer, page))
                 ref = shards[f"kv{layer}"]
-                state.pages[layer, page] = (transfer, ref)
                 if previous and previous[1] != ref:
-                    state.owner.discard(previous[1])
+                    previous_transfer, old_ref = previous
+                    if getattr(previous_transfer, "host_cache", None) is not None:
+                        previous_transfer.discard_ref(old_ref, state.owner.discard)
+                    else:
+                        state.owner.discard(old_ref)
+                state.pages[layer, page] = (transfer, ref)
             consumed += count
         state.length += length
 
@@ -766,4 +772,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         self._pd_prefixes.clear()
         if self.transfer.profile:
             logger.info("DataSystem HiSparse transfers %s", self.transfer.stats())
+        cache = getattr(self.transfer, "host_cache", None)
+        if cache is not None:
+            cache.close()
         super().destroy()

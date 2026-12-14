@@ -35,6 +35,7 @@ class _Receipt:
     error: str | None = None
     retry_at: float = 0
     delay: float = 0.01
+    cache_transfer: object = None
 
     def defer(self):
         jitter = 0.75 + int(self.ticket[-2:], 16) / 1020
@@ -267,6 +268,9 @@ class DataSystemPDHandoff:
                 del self.detached[key]
 
     def _finish(self, receipt):
+        if receipt.cache_transfer is not None:
+            receipt.cache_transfer.discard_host_cache()
+            receipt.cache_transfer = None
         try:
             if receipt.error is None:
                 receipt.claim.ack()
@@ -354,6 +358,8 @@ class DataSystemPDHandoff:
                 for layer in c.kv_layers:
                     state.pages[layer, page] = c.transfer, hold[f"kv{layer}"]
             transfer = c.transfer.for_store(claim.store)
+            if getattr(transfer, "host_cache", None) is not None:
+                receipt.cache_transfer = transfer
             for start in range(private_start, length, c.page_size):
                 page = start // c.page_size
                 for layer in c.kv_layers:
