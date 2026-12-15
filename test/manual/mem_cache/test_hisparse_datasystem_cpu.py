@@ -445,6 +445,68 @@ class TestHostOnload(unittest.TestCase):
         torch.testing.assert_close(c.index_layers[0][4:6], c.index_layers[0][:2])
         self.assertFalse(any(self.client.refcounts.values()))
 
+    def test_private_layer_pipeline_joins_before_page_switch(self):
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0] + 41
+        c.transfer = PageTransfer(c.store, profile=True)
+        state = c._new_state("async-tail")
+        self.addCleanup(state.close)
+        with patch.dict(os.environ, HISPARSE_WRITE_PIPELINE="2"):
+            c._write_rows(state, 0, [0], c.kv_layers)
+        self.addCleanup(c._write_pipeline.close)
+        before = dict(state.pages)
+        allow, other = Event(), Event()
+        store = state.owner.store
+        commit = store.commit
+
+        def reverse(write):
+            if write.op_id.endswith("kv0") and not allow.wait(5):
+                raise TimeoutError("first layer not released")
+            ref = commit(write)
+            if write.op_id.endswith("kv1"):
+                other.set()
+            return ref
+
+        with patch.object(store, "commit", side_effect=reverse), ThreadPoolExecutor(1) as worker:
+            append = worker.submit(c._write_rows, state, 1, [1], c.kv_layers)
+            try:
+                self.assertTrue(other.wait(5))
+                self.assertFalse(append.done())
+                self.assertEqual(state.pages, before)
+                self.assertEqual(state.length, 1)
+            finally:
+                allow.set()
+            append.result(timeout=5)
+        self.assertEqual(state.length, 2)
+        for layer, tensor in c.kv_layers.items():
+            ref = state.pages[layer, 0][1]
+            with store.acquire_read(ref) as read:
+                self.assertEqual(bytes(read.view), bytes(tensor[:2].flatten().tolist()))
+        self.assertEqual(c.transfer.stats()["write_pipeline_pages"], 4)
+        self.assertEqual(c.store.window_used, 0)
+
+    def test_failed_private_layer_keeps_old_snapshot(self):
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0] + 10
+        state = c._new_state("failed-tail")
+        self.addCleanup(state.close)
+        with patch.dict(os.environ, HISPARSE_WRITE_PIPELINE="2"):
+            c._write_rows(state, 0, [0], c.kv_layers)
+        self.addCleanup(c._write_pipeline.close)
+        before = dict(state.pages)
+        commit = state.owner.store.commit
+
+        def fail(write):
+            if write.op_id.endswith("kv1"):
+                raise OSError("owner rejected write")
+            return commit(write)
+
+        with patch.object(state.owner.store, "commit", side_effect=fail), self.assertRaises(OSError):
+            c._write_rows(state, 1, [1], c.kv_layers)
+        self.assertEqual(state.pages, before)
+        self.assertEqual(state.length, 1)
+        self.assertEqual(c.store.window_used, 0)
+
     def test_decode_replaces_tail_with_prefetch_in_flight(self):
         from hisparse_onload.host_cache import HostPageCache
 

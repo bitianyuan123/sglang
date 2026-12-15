@@ -10,7 +10,7 @@ import struct
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import cached_property, wraps
 
 import torch
 from hisparse_onload import (
@@ -21,6 +21,7 @@ from hisparse_onload import (
     write_blocks,
 )
 from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.write_pipeline import WritePipeline
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
     HiSparseCoordinator,
@@ -436,6 +437,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     req.storage_hit_length += len(locs)
         return restored
 
+    @cached_property
+    def _write_pipeline(self):
+        return WritePipeline()
+
     def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=()):
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
@@ -471,19 +476,22 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     keys = ()
                     continue
             else:
-                shards = {}
-                for layer in self.kv_layers:
-                    previous = state.pages.get((layer, page))
-                    role = f"kv{layer}"
-                    shards[role] = transfer.write(
-                        op_id + role,
+                layers = (
+                    (
+                        f"kv{layer}",
                         tensors[layer],
-                        self.row_layout,
-                        self.row_layout,
-                        pairs,
-                        self.page_size * self.item_size_bytes,
-                        base_ref=previous[1] if previous else None,
+                        state.pages.get((layer, page), (None, None))[1],
                     )
+                    for layer in self.kv_layers
+                )
+                shards = self._write_pipeline.write_layers(
+                    transfer,
+                    op_id,
+                    layers,
+                    self.row_layout,
+                    pairs,
+                    self.page_size * self.item_size_bytes,
+                )
             for layer in self.kv_layers:
                 previous = state.pages.get((layer, page))
                 ref = shards[f"kv{layer}"]
