@@ -472,6 +472,136 @@ class TestHostOnload(unittest.TestCase):
         self.assertFalse(self.client.objects)
         self.assertEqual(c.transfer.tail_pool.used, 0)
 
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24",
+                HISPARSE_ASYNC_SEAL_DEPTH="2", HISPARSE_ASYNC_SEAL_WORKERS="2")
+    def test_decode_seals_layers_out_of_order_while_next_page_is_written(self):
+        from hisparse_onload.private_tail import PrivateTail
+
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0] + 40
+        c.transfer = PageTransfer(c.store, profile=True)
+        state = c.requests[0] = c._new_state("overlap")
+        self.addCleanup(c._write_pipeline.close)
+        self.addCleanup(state.close)
+        c._write_rows(state, 0, [0], c.kv_layers, decode=True)
+        store = state.owner.store
+        allow, started = Event(), Event()
+        commit = store.commit
+
+        def delayed(lease):
+            if lease.op_id.endswith("kv0"):
+                started.set()
+                if not allow.wait(5):
+                    raise TimeoutError("first layer not released")
+            return commit(lease)
+
+        with patch.object(store, "commit", side_effect=delayed):
+            try:
+                c._write_rows(state, 1, [1], c.kv_layers, decode=True)
+                self.assertTrue(started.wait(5))
+                state.seals.jobs[-1][0].result(timeout=5)
+                c._write_rows(state, 2, [2], c.kv_layers, decode=True)
+                self.assertEqual(state.length, 3)
+                self.assertTrue(state.pages[0, 0][1].complete)
+                self.assertNotIsInstance(state.pages[1, 0][1], PrivateTail)
+                for layer, tensor in c.kv_layers.items():
+                    c._apply_plan([(0, 0, 6), (0, 1, 7), (0, 2, 8)], layer)
+                    torch.testing.assert_close(tensor[6:9], tensor[:3])
+            finally:
+                allow.set()
+            state.seals.drain()
+        for layer, tensor in c.kv_layers.items():
+            ref = state.pages[layer, 0][1]
+            self.assertEqual(ref.op_id, f"page0_1_1kv{layer}")
+            with store.acquire_read(ref) as read:
+                self.assertEqual(bytes(read.view), bytes(tensor[:2].flatten().tolist()))
+        self.assertEqual(c.transfer.stats()["seal_confirmed"], 2)
+        state.close()
+        self.assertFalse(self.client.objects)
+        self.assertEqual((c.transfer.tail_pool.used, c.store.window_used), (0, 0))
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_private_sealing_never_applies_to_pd_or_prefill(self):
+        from hisparse_onload.private_tail import PrivateTail
+
+        c = self.c
+        c.transfer = PageTransfer(c.store, profile=True)
+        self.addCleanup(c._write_pipeline.close)
+        for mode in ("prefill", "direct_ready", "handoff_key", "pd_prefix_len"):
+            with self.subTest(mode=mode):
+                state = c._new_state(mode)
+                try:
+                    if mode != "prefill":
+                        setattr(state, mode, True)
+                    c._write_rows(state, 0, [0], c.kv_layers, decode=mode != "prefill")
+                    c._write_rows(state, 1, [1], c.kv_layers, decode=mode != "prefill")
+                    self.assertNotIsInstance(state.pages[0, 0][1], PrivateTail)
+                    self.assertIsNone(state.seals)
+                finally:
+                    state.close()
+        self.assertEqual(c.transfer.stats().get("seal_submitted", 0), 0)
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_release_waits_for_decode_commit_before_closing_private_owner(self):
+        c = self.c
+        c.transfer = PageTransfer(c.store, profile=True)
+        state = c.requests[0] = c._new_state("releasing")
+        self.addCleanup(c._write_pipeline.close)
+        c._write_rows(state, 0, [0], c.kv_layers, decode=True)
+        store = state.owner.store
+        allow, draining = Event(), Event()
+        commit = store.commit
+        drain = c._write_pipeline.seals.drain
+
+        def delayed(lease):
+            if not allow.wait(5):
+                raise TimeoutError("commit not released")
+            return commit(lease)
+
+        def on_drain():
+            draining.set()
+            drain()
+
+        with (patch.object(store, "commit", side_effect=delayed),
+              patch.object(c._write_pipeline.seals, "drain", side_effect=on_drain),
+              patch.object(state.owner, "close", wraps=state.owner.close) as close,
+              ThreadPoolExecutor(1) as worker):
+            c._write_rows(state, 1, [1], c.kv_layers, decode=True)
+            release = worker.submit(c.release_request, self.req(0))
+            try:
+                self.assertTrue(draining.wait(5))
+                close.assert_not_called()
+                self.assertFalse(release.done())
+            finally:
+                allow.set()
+            release.result(timeout=5)
+            close.assert_called_once()
+        self.assertFalse(c.requests or self.client.objects)
+        self.assertEqual((c.transfer.tail_pool.used, c.store.window_used), (0, 0))
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2")
+    def test_failed_private_seal_rejects_decode_and_destroy_drains_all_owners(self):
+        c = self.c
+        c.transfer = PageTransfer(c.store, profile=True)
+        state = c.requests[0] = c._new_state("failure")
+        c._write_rows(state, 0, [0], c.kv_layers, decode=True)
+        with patch.object(state.owner.store, "commit", side_effect=OSError("offline")):
+            c._write_rows(state, 1, [1], c.kv_layers, decode=True)
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                state.seals.drain()
+        with self.assertRaisesRegex(RuntimeError, "seal failed"):
+            c._apply_plan([(0, 0, 6)], 0)
+        with self.assertRaisesRegex(RuntimeError, "seal failed"):
+            c._write_rows(state, 2, [2], c.kv_layers, decode=True)
+        self.assertEqual(state.length, 2)
+        with patch.object(CPUKernel, "destroy", create=True) as destroy:
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                c.destroy()
+            destroy.assert_called_once()
+        self.assertIsNone(c._write_pipeline.seals.executor)
+        self.assertFalse(state.pages or c.requests or self.client.objects)
+        self.assertEqual(c.store.window_used, 0)
+
     def test_lost_retirement_ack_does_not_expose_mixed_layers(self):
         c = self.c
         c.kv_layers[1] = c.kv_layers[0] + 25

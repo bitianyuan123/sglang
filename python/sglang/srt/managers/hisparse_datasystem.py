@@ -20,6 +20,7 @@ from hisparse_onload import (
     open_store,
     write_blocks,
 )
+from hisparse_onload.async_seal import DeferredSeals
 from hisparse_onload.batch_groups import gather_scoped
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
@@ -64,6 +65,7 @@ class _RequestPages:
     handoff_key: tuple | None = None
     direct_ready: bool = False
     retired: list = field(default_factory=list)
+    seals: DeferredSeals | None = None
 
     def drain_retired(self):
         while self.retired:
@@ -75,6 +77,14 @@ class _RequestPages:
             self.retired.pop()
 
     def close(self):
+        try:
+            if self.seals is not None:
+                self.seals.drain()
+        finally:
+            self.release_drained()
+
+    def release_drained(self):
+        self.seals = None
         if getattr(self.transfer, "host_cache", None) is not None:
             self.transfer.discard_host_cache()
         limit = getattr(self.owner, "max_close_batch_size", None)
@@ -465,8 +475,11 @@ class DataSystemCoordinator(HiSparseCoordinator):
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
         length = len(rows)
+        if decode and self._write_pipeline.seals.depth:
+            self._write_pipeline.seals.poll()
         state.drain_retired()
         changes = {}
+        completed = []
         published = self.store.resolve(keys) if keys else ()
         consumed = 0
         while consumed < length:
@@ -517,10 +530,20 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     pairs,
                     self.page_size * self.item_size_bytes,
                     tail_valid=tail_valid,
+                    complete=(
+                        decode
+                        and offset + count == self.page_size
+                        and not state.direct_ready
+                        and not state.pd_prefix_len
+                        and state.handoff_key is None
+                    ),
                 )
             for layer in self.kv_layers:
-                ref = shards[f"kv{layer}"]
+                role = f"kv{layer}"
+                ref = shards[role]
                 changes[layer, page] = transfer, ref
+                if isinstance(ref, PrivateTail) and ref.complete:
+                    completed.append(((layer, page), ref, op_id + role))
             consumed += count
         for key, (_, ref) in changes.items():
             previous = state.pages.get(key)
@@ -528,6 +551,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 state.retired.append(previous)
         state.pages.update(changes)
         state.length += length
+        for key, tail, seal_id in completed:
+            state.seals = self._write_pipeline.seals
+
+            def install(ref, key=key):
+                state.pages[key] = state.transfer, ref
+
+            state.seals.submit(tail, seal_id, install)
         if state.retired:
             try:
                 state.drain_retired()
@@ -709,6 +739,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
             self.req_to_host_pool[slot, pos] = pos
 
     def _apply_plan(self, plan, layer):
+        pipeline = vars(self).get("_write_pipeline")
+        if pipeline is not None and pipeline.seals.depth:
+            pipeline.seals.poll()
         groups = defaultdict(list)
         for slot, source, target in plan:
             state = self.requests[slot]
@@ -801,10 +834,18 @@ class DataSystemCoordinator(HiSparseCoordinator):
 
     @requires_healthy_device
     def destroy(self):
+        try:
+            pipeline = vars(self).get("_write_pipeline")
+            if pipeline is not None:
+                pipeline.close()
+        finally:
+            self._destroy_drained()
+
+    def _destroy_drained(self):
         if self.handoff:
             self.handoff.close()
         for state in list(self.requests.values()):
-            state.close()
+            state.release_drained()
         self.requests.clear()
         for prefix in self._pd_prefixes.values():
             for hold in prefix:
