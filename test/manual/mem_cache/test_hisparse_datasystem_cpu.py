@@ -445,6 +445,58 @@ class TestHostOnload(unittest.TestCase):
         torch.testing.assert_close(c.index_layers[0][4:6], c.index_layers[0][:2])
         self.assertFalse(any(self.client.refcounts.values()))
 
+    def test_incremental_decode_from_local_tail_then_sealed_page(self):
+        from hisparse_onload.private_tail import PrivateTail
+
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0] + 41
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="12"):
+            c.transfer = PageTransfer(c.store, profile=True)
+        state = c.requests[0] = c._new_state("growing")
+        self.addCleanup(state.close)
+        c._write_rows(state, 0, [0], c.kv_layers, decode=True)
+        self.assertFalse(self.client.objects)
+        self.assertEqual(c.transfer.tail_pool.used, 12)
+        for layer in c.kv_layers:
+            self.assertIsInstance(state.pages[layer, 0][1], PrivateTail)
+            c._apply_plan([(0, 0, 5)], layer)
+            torch.testing.assert_close(c.kv_layers[layer][5], c.kv_layers[layer][0])
+        c._write_rows(state, 1, [1], c.kv_layers, decode=True)
+        self.assertEqual(state.length, 2)
+        self.assertEqual(c.transfer.tail_pool.used, 0)
+        for layer in c.kv_layers:
+            c._apply_plan([(0, 0, 5), (0, 1, 6)], layer)
+            torch.testing.assert_close(c.kv_layers[layer][5:7], c.kv_layers[layer][:2])
+        c._write_rows(state, 2, [2], c.kv_layers, decode=True)
+        state.close()
+        self.assertFalse(self.client.objects)
+        self.assertEqual(c.transfer.tail_pool.used, 0)
+
+    def test_lost_retirement_ack_does_not_expose_mixed_layers(self):
+        c = self.c
+        c.kv_layers[1] = c.kv_layers[0] + 25
+        state = c.requests[0] = c._new_state("retirement")
+        self.addCleanup(state.close)
+        c._write_rows(state, 0, [0], c.kv_layers)
+        deleted = []
+        discard = state.owner.discard
+
+        def lost_ack(ref):
+            discard(ref)
+            deleted.append(ref)
+            if len(deleted) == 2:
+                raise OSError("lost reply")
+
+        with patch.object(state.owner, "discard", side_effect=lost_ack):
+            c._write_rows(state, 1, [1], c.kv_layers, decode=True)
+        self.assertEqual(state.length, 2)
+        self.assertEqual(len(state.retired), 1)
+        for layer in c.kv_layers:
+            c._apply_plan([(0, 0, 5), (0, 1, 6)], layer)
+            torch.testing.assert_close(c.kv_layers[layer][5:7], c.kv_layers[layer][:2])
+        c._write_rows(state, 2, [2], c.kv_layers, decode=True)
+        self.assertFalse(state.retired)
+
     def test_private_layer_pipeline_joins_before_page_switch(self):
         c = self.c
         c.kv_layers[1] = c.kv_layers[0] + 41

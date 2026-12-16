@@ -21,6 +21,7 @@ from hisparse_onload import (
     write_blocks,
 )
 from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
@@ -62,12 +63,31 @@ class _RequestPages:
     holds: list = field(default_factory=list)
     handoff_key: tuple | None = None
     direct_ready: bool = False
+    retired: list = field(default_factory=list)
+
+    def drain_retired(self):
+        while self.retired:
+            transfer, ref = self.retired[-1]
+            if getattr(transfer, "host_cache", None) is not None:
+                transfer.discard_ref(ref, self.owner.discard)
+            else:
+                self.owner.discard(ref)
+            self.retired.pop()
 
     def close(self):
         if getattr(self.transfer, "host_cache", None) is not None:
             self.transfer.discard_host_cache()
-        self.owner.close()
+        limit = getattr(self.owner, "max_close_batch_size", None)
+        if type(limit) is int:
+            size = int(os.environ.get("HISPARSE_CLOSE_BATCH_SIZE", "256"))
+            if not 1 <= size <= limit:
+                raise ValueError("invalid DataSystem close batch size")
+            self.owner.close(batch_size=size)
+        else:
+            self.owner.close()
+        self.retired.clear()
         self.release_holds()
+        self.pages.clear()
 
     def release_holds(self):
         while self.holds:
@@ -441,10 +461,12 @@ class DataSystemCoordinator(HiSparseCoordinator):
     def _write_pipeline(self):
         return WritePipeline()
 
-    def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=()):
+    def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=(), decode=False):
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
         length = len(rows)
+        state.drain_retired()
+        changes = {}
         published = self.store.resolve(keys) if keys else ()
         consumed = 0
         while consumed < length:
@@ -484,6 +506,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     )
                     for layer in self.kv_layers
                 )
+                tail_valid = None
+                if decode and offset + count < self.page_size and getattr(transfer, "tail_pool", None):
+                    tail_valid = (1 << (offset + count)) - 1
                 shards = self._write_pipeline.write_layers(
                     transfer,
                     op_id,
@@ -491,19 +516,25 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     self.row_layout,
                     pairs,
                     self.page_size * self.item_size_bytes,
+                    tail_valid=tail_valid,
                 )
             for layer in self.kv_layers:
-                previous = state.pages.get((layer, page))
                 ref = shards[f"kv{layer}"]
-                if previous and previous[1] != ref:
-                    previous_transfer, old_ref = previous
-                    if getattr(previous_transfer, "host_cache", None) is not None:
-                        previous_transfer.discard_ref(old_ref, state.owner.discard)
-                    else:
-                        state.owner.discard(old_ref)
-                state.pages[layer, page] = (transfer, ref)
+                changes[layer, page] = transfer, ref
             consumed += count
+        for key, (_, ref) in changes.items():
+            previous = state.pages.get(key)
+            if previous and previous[1] != ref and not isinstance(previous[1], PrivateTail):
+                state.retired.append(previous)
+        state.pages.update(changes)
         state.length += length
+        if state.retired:
+            try:
+                state.drain_retired()
+            except DrainError:
+                raise
+            except (OSError, RuntimeError, BufferError):
+                logger.warning("Retry HiSparse superseded page cleanup before the next append")
 
     def _new_state(self, request_id):
         owner = self.store.private_request()
@@ -674,7 +705,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         hot = [min(pos, self.device_buffer_size) for pos in positions]
         rows = self.req_to_device_buffer[list(slots), hot].tolist()
         for (slot, pos), src in zip(pending, rows):
-            self._write_rows(self.requests[slot], pos, [src], self.kv_layers)
+            self._write_rows(self.requests[slot], pos, [src], self.kv_layers, decode=True)
             self.req_to_host_pool[slot, pos] = pos
 
     def _apply_plan(self, plan, layer):
@@ -690,7 +721,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
             state = self.requests[slot]
             transfer, ref = state.pages[layer, page]
             item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
-            reads.append((transfer, state.request_id, item))
+            reader = ref if isinstance(ref, PrivateTail) else transfer
+            reads.append((reader, state.request_id, item))
         gather_scoped(reads)
 
     @requires_healthy_device
