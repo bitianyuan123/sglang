@@ -401,7 +401,18 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(c.requests, {})
 
     def test_prefix_hits_reuse_one_manifest_lookup_per_admission(self):
+        self._check_manifest_lookups(0)
+
+    def test_overlapping_requests_share_only_the_prefix_manifest(self):
+        if not hasattr(self.c.store, "_live_manifests"):
+            self.skipTest("requires a live manifest SDK")
+        self._check_manifest_lookups(65536)
+
+    def _check_manifest_lookups(self, budget):
         c = self.c
+        with patch.dict(os.environ, HISPARSE_LIVE_MANIFEST_BYTES=str(budget)):
+            c.store = self.sdk.HiSparseStore(self.client, 128)
+            c.transfer = PageTransfer(c.store)
         a, b = self.req(0), self.req(1)
         c.publish_finished_prefill(a)
         with patch.object(self.client, "get", wraps=self.client.get) as get:
@@ -413,7 +424,7 @@ class TestHostOnload(unittest.TestCase):
             if ".manifest." in call.args[0][0]
         ]
         batch = [2] if hasattr(c.store, "resolve_snapshot") else [2, 1, 1]
-        self.assertEqual(manifests, batch * 2)
+        self.assertEqual(manifests, batch if budget else batch * 2)
         self.assertEqual(len(c.requests[0].holds), 2)
         self.assertEqual(b.prefix_len, 4)
         c.release_request(a)
