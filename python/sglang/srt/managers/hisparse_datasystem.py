@@ -22,6 +22,7 @@ from hisparse_onload import (
 )
 from hisparse_onload.async_seal import DeferredSeals
 from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.prefix_snapshot import PrefixLookup
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
 from sglang.srt.managers.hisparse_coordinator import (
@@ -263,15 +264,22 @@ class DataSystemCoordinator(HiSparseCoordinator):
         for name, tensor, layout, source, _ in self._index_parts(logical_rows):
             yield shards[name], tensor, layout, layout, [(0, source)]
 
-    def _restore_index(self, shards, logical_rows, request_id):
+    def _bind_prefix(self, state, logical_rows):
+        if not state.holds:
+            return
         self.transfer.gather_batch(
-            self._index_reads(shards, logical_rows), request_id=request_id
+            self._prefix_reads(state.holds, logical_rows), request_id=state.request_id
         )
+        for page, hold in enumerate(state.holds):
+            for layer in self.kv_layers:
+                state.pages[layer, page] = self.transfer, hold[f"kv{layer}"]
 
-    def _prefix_reads(self, complete, logical, physical):
+    def _prefix_reads(self, complete, logical, physical=None):
         for i, shards in enumerate(complete):
             span = slice(i * self.page_size, (i + 1) * self.page_size)
             yield from self._index_reads(shards, logical[span])
+            if physical is None:
+                continue
             pairs = list(enumerate(physical[span]))
             for layer, tensor in self.kv_layers.items():
                 yield (
@@ -341,11 +349,14 @@ class DataSystemCoordinator(HiSparseCoordinator):
 
     def _retain_prefix(self, keys, holds):
         complete = []
-        for key, shards in zip(keys, self.store.resolve(keys), strict=True):
+        lookup = PrefixLookup(self.store, keys)
+        manifests = lookup.manifests()
+        for key in keys:
+            shards = manifests[key]
             if not shards or set(shards) != self.shards:
                 break
             try:
-                retained = self.store.retain(key)
+                retained = lookup.retain(key)
             except KeyError:
                 break
             holds.callback(retained.release)
@@ -480,7 +491,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
         state.drain_retired()
         changes = {}
         completed = []
-        published = self.store.resolve(keys) if keys else ()
+        if keys:
+            lookup = PrefixLookup(self.store, keys[start // self.page_size :])
+            published = lookup.manifests()
         consumed = 0
         while consumed < length:
             page, offset = divmod(start + consumed, self.page_size)
@@ -496,10 +509,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 parts = self._page_parts(
                     tensors, pairs, logical_rows[consumed : consumed + count]
                 )
-                shards = self._publish_page(op_id, published[page], parts)
+                shards = self._publish_page(op_id, published[op_id], parts)
                 if shards is not None and state.owner is not None:
                     try:
-                        hold = self.store.retain(op_id)
+                        hold = lookup.retain(op_id)
                     except KeyError:
                         shards = None
                     else:
@@ -579,11 +592,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         state.pd_prefix_len = state.length = len(state.holds) * self.page_size
         try:
             keys = self._prefix_keys(req, len(logical_rows))
-            for page, hold in enumerate(state.holds):
-                span = slice(page * self.page_size, (page + 1) * self.page_size)
-                self._restore_index(hold, logical_rows[span], req.rid)
-                for layer in self.kv_layers:
-                    state.pages[layer, page] = self.transfer, hold[f"kv{layer}"]
+            self._bind_prefix(state, logical_rows)
             self._write_rows(
                 state,
                 state.length,

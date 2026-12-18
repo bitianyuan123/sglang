@@ -352,11 +352,7 @@ class DataSystemPDHandoff:
                 releasing.pop_all()
             if len(state.holds) != len(keys):
                 raise KeyError("missing DataSystem snapshot dependency")
-            for page, hold in enumerate(state.holds):
-                start = page * c.page_size
-                c._restore_index(hold, logical[start : start + c.page_size], req.rid)
-                for layer in c.kv_layers:
-                    state.pages[layer, page] = c.transfer, hold[f"kv{layer}"]
+            c._bind_prefix(state, logical)
             transfer = c.transfer.for_store(claim.store)
             if getattr(transfer, "host_cache", None) is not None:
                 receipt.cache_transfer = transfer

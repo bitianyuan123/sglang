@@ -400,6 +400,25 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(c.req_to_token_pool.req_to_token[1, :4].tolist(), [0, 1, 6, 7])
         self.assertEqual(c.requests, {})
 
+    def test_prefix_hits_reuse_one_manifest_lookup_per_admission(self):
+        c = self.c
+        a, b = self.req(0), self.req(1)
+        c.publish_finished_prefill(a)
+        with patch.object(self.client, "get", wraps=self.client.get) as get:
+            c.admit_request_into_staging(a)
+            c.restore_prefill_prefixes(SimpleNamespace(reqs=[b]))
+        manifests = [
+            len(call.args[0])
+            for call in get.call_args_list
+            if ".manifest." in call.args[0][0]
+        ]
+        batch = [2] if hasattr(c.store, "resolve_snapshot") else [2, 1, 1]
+        self.assertEqual(manifests, batch * 2)
+        self.assertEqual(len(c.requests[0].holds), 2)
+        self.assertEqual(b.prefix_len, 4)
+        c.release_request(a)
+        self.assertFalse(any(self.client.refcounts.values()))
+
     def test_missing_index_truncates_prefix(self):
         c = self.c
         a = self.req(0)
