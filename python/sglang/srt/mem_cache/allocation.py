@@ -381,7 +381,9 @@ def _alloc_page_size(batch: ScheduleBatch) -> int:
     return batch.tree_cache.page_size
 
 
-def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bool]:
+def _prefix_kv_indices(
+    batch: ScheduleBatch, req: Req, external_prefixes=None
+) -> tuple[torch.Tensor, bool]:
     """Return ``(indices, in_place)`` for req's prefix.
 
     A request holding its row (a later chunk, a borrowed session record)
@@ -400,6 +402,8 @@ def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bo
         return row[: req.prefix_len], True
     if req.prefix_len == 0:
         return _EMPTY_PREFIX, False
+    if external_prefixes and req.rid in external_prefixes:
+        return external_prefixes[req.rid], False
     return batch.tree_cache.prefix_device_indices(req), False
 
 
@@ -449,6 +453,8 @@ def _prefix_last_locs(
 
 def alloc_for_extend(
     batch: ScheduleBatch,
+    *,
+    external_prefixes=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Allocate KV cache for extend batch and write to req_to_token_pool.
@@ -460,7 +466,7 @@ def alloc_for_extend(
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 
-    prefixes = [_prefix_kv_indices(batch, r) for r in batch.reqs]
+    prefixes = [_prefix_kv_indices(batch, r, external_prefixes) for r in batch.reqs]
     prefix_tensors = [t for t, _ in prefixes]
     prefix_in_place = [in_place for _, in_place in prefixes]
 

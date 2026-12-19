@@ -953,7 +953,108 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
-class HiCacheFile(HiCacheStorage):
+def restorable_pool_prefixes(keys, pool_transfers, has_component):
+    # Longest contiguous KV prefix present in storage.
+    kv_pages = next(
+        (i for i in range(len(keys)) if not has_component(i, PoolName.KV)),
+        len(keys),
+    )
+
+    hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
+    restorable = list(range(1, kv_pages + 1))
+
+    for transfer in pool_transfers or []:
+        if not restorable:
+            break
+        name = transfer.name
+        if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+            boundary = next(
+                (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
+            )
+            pool_restorable = set(range(1, boundary + 1))
+        elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+            trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+            pool_restorable = set()
+            for prefix_len in range(1, kv_pages + 1):
+                if all(
+                    has_component(i, name)
+                    for i in range(max(0, prefix_len - trailing), prefix_len)
+                ):
+                    pool_restorable.add(prefix_len)
+            boundary = max(pool_restorable, default=0)
+        else:
+            raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+        if boundary:
+            hit_count[name] = boundary
+        restorable = [p for p in restorable if p in pool_restorable]
+
+    final_pages = restorable[-1] if restorable else 0
+    return PoolTransferResult(final_pages, hit_count, restorable)
+
+
+class HiCachePageStorage(HiCacheStorage):
+    def _log_key(self, pool_name: str, key: str) -> str:
+        return key if pool_name == PoolName.KV else f"{key}.{pool_name}"
+
+    def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
+        """Read one page from storage into host_pool at page_offset."""
+        storage_key = self._log_key(pool_name, key)
+        data_page = self.get(storage_key, host_pool.get_dummy_flat_data_page())
+        if data_page is None:
+            return False
+        host_pool.set_from_flat_data_page(page_offset, data_page)
+        return True
+
+    def _write_page(
+        self, pool_name: str, key: str, host_pool, page_offset: int
+    ) -> bool:
+        """Write one page from host_pool at page_offset to storage as raw bytes."""
+        storage_key = self._log_key(pool_name, key)
+        data_page = host_pool.get_data_page(page_offset, flat=True)
+        return self.set(storage_key, data_page)
+
+    def _batch_io_v2(self, transfers: List[PoolTransfer], op_fn):
+        results: dict[str, List[bool]] = {}
+        for transfer in transfers:
+            host_pool = self.registered_pools[transfer.name]
+            keys = transfer.keys or []
+            page_size = l3_page_span(host_pool)
+            expected = len(keys) * page_size
+            host_indices = transfer.host_indices
+
+            if host_indices is None or host_indices.numel() != expected:
+                logger.error(
+                    "%s indices length mismatch for %s: expected %s, got %s",
+                    op_fn.__name__,
+                    transfer.name,
+                    expected,
+                    host_indices.numel() if host_indices is not None else 0,
+                )
+                results[transfer.name] = [False] * len(keys)
+                continue
+
+            results[transfer.name] = [
+                op_fn(transfer.name, key, host_pool, host_indices[i * page_size].item())
+                for i, key in enumerate(keys)
+            ]
+        return results
+
+    def batch_get_v2(
+        self,
+        transfers: List[PoolTransfer],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> dict[str, List[bool]]:
+        return self._batch_io_v2(transfers, self._read_page)
+
+    def batch_set_v2(
+        self,
+        transfers: List[PoolTransfer],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> dict[str, List[bool]]:
+        return self._batch_io_v2(transfers, self._write_page)
+
+
+class HiCacheFile(HiCachePageStorage):
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
@@ -1445,45 +1546,7 @@ class HiCacheFile(HiCacheStorage):
                 for stem in self._get_component_keys(keys[page_idx], name)
             )
 
-        # Longest contiguous KV prefix present in storage.
-        kv_pages = next(
-            (i for i in range(len(keys)) if not has_component(i, PoolName.KV)),
-            len(keys),
-        )
-
-        hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        restorable = list(range(1, kv_pages + 1))
-
-        for transfer in pool_transfers or []:
-            if not restorable:
-                break
-            name = transfer.name
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
-                )
-                pool_restorable = set(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                pool_restorable = set()
-                for prefix_len in range(1, kv_pages + 1):
-                    if all(
-                        has_component(i, name)
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.add(prefix_len)
-                boundary = max(pool_restorable, default=0)
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[name] = boundary
-            restorable = [p for p in restorable if p in pool_restorable]
-
-        final_pages = restorable[-1] if restorable else 0
-        return PoolTransferResult(final_pages, hit_count, restorable)
-
-    def _log_key(self, pool_name: str, key: str) -> str:
-        return key if pool_name == PoolName.KV else f"{key}.{pool_name}"
+        return restorable_pool_prefixes(keys, pool_transfers, has_component)
 
     def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
         """Read one page from storage into host_pool at page_offset."""
@@ -1508,46 +1571,6 @@ class HiCacheFile(HiCacheStorage):
             return self._set_page(key, data_page, pool_name)
         storage_key = self._log_key(pool_name, key)
         return self.set(storage_key, data_page)
-
-    def _batch_io_v2(self, transfers: List[PoolTransfer], op_fn):
-        results: dict[str, List[bool]] = {}
-        for transfer in transfers:
-            host_pool = self.registered_pools[transfer.name]
-            keys = transfer.keys or []
-            page_size = l3_page_span(host_pool)
-            expected = len(keys) * page_size
-            host_indices = transfer.host_indices
-
-            if host_indices is None or host_indices.numel() != expected:
-                logger.error(
-                    "%s indices length mismatch for %s: expected %s, got %s",
-                    op_fn.__name__,
-                    transfer.name,
-                    expected,
-                    host_indices.numel() if host_indices is not None else 0,
-                )
-                results[transfer.name] = [False] * len(keys)
-                continue
-
-            results[transfer.name] = [
-                op_fn(transfer.name, key, host_pool, host_indices[i * page_size].item())
-                for i, key in enumerate(keys)
-            ]
-        return results
-
-    def batch_get_v2(
-        self,
-        transfers: List[PoolTransfer],
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-    ) -> dict[str, List[bool]]:
-        return self._batch_io_v2(transfers, self._read_page)
-
-    def batch_set_v2(
-        self,
-        transfers: List[PoolTransfer],
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-    ) -> dict[str, List[bool]]:
-        return self._batch_io_v2(transfers, self._write_page)
 
     def clear(self) -> bool:
         try:
