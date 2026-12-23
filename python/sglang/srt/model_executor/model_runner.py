@@ -1212,7 +1212,7 @@ class ModelRunner:
             from sglang.srt.managers.hisparse_datasystem import DataSystemCoordinator
 
             if not get_exec().graph.disable_cuda_graph:
-                raise ValueError("DataSystem HiSparse requires --disable-cuda-graph")
+                DataSystemCoordinator.mapped_budget(datasystem, graph=True)
             coordinator = functools.partial(
                 DataSystemCoordinator, datasystem=datasystem
             )
@@ -2325,8 +2325,7 @@ class ModelRunner:
                 and self.hisparse_coordinator is not None
             ):
                 forward_batch.hisparse_coordinator = self.hisparse_coordinator
-                self.hisparse_coordinator.wait_for_pending_backup()
-                self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
+                self.hisparse_coordinator.prepare_decode(forward_batch.batch_size)
 
             if self.uocr_greedy_graph is not None:
                 self.uocr_greedy_graph.before_forward(

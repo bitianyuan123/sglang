@@ -1363,6 +1363,13 @@ class HiSparseCoordinator:
                 device_locs.record_stream(self.decode_backup_stream)
         self._has_pending_backup = True
 
+    def prepare_graph_capture(self, batch_size: int) -> None:
+        self.num_real_reqs.fill_(batch_size)
+
+    def prepare_decode(self, batch_size: int) -> None:
+        self.wait_for_pending_backup()
+        self.num_real_reqs.fill_(batch_size)
+
     def wait_for_pending_backup(self) -> None:
         if not self._has_pending_backup:
             return

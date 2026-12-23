@@ -31,6 +31,9 @@ def load(name, path):
 
 
 class CPUKernel:
+    def prepare_decode(self, batch_size):
+        self.num_real_reqs = torch.tensor([batch_size], dtype=torch.int32)
+
     def _run_swap_in_kernel(self, slots, lengths, top, layer, record_plan=False):
         assert record_plan and self.plan_only
         self._miss_src[0, :2] = top[0]
@@ -163,6 +166,298 @@ class TestHostOnload(unittest.TestCase):
             storage_hit_length=0,
             _compute_max_prefix_len=lambda n: n - 1,
         )
+
+    def test_indexer_queue_uses_real_request_slots_and_only_valid_pairs(self):
+        c = self.c
+        c._use_indexer_queue = True
+        self.assertIsNone(c.indexer_queue)
+        req = self.req(1)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        selected = torch.tensor([[4, 1], [7, 8]], dtype=torch.int64)
+        with patch.object(c, "_apply_plan", wraps=c._apply_plan) as apply:
+            c.swap_in_selected_pages(torch.tensor([1, 0]), torch.tensor([6, 0]), selected, 0)
+            apply.assert_called_once_with([(1, 4, 9), (1, 1, 10)], 0)
+        self.assertEqual(c.indexer_queue.counts["miss_rows"], 2)
+        self.assertEqual(c.kv_layers[0][9:11].tolist(), [[12, 13, 14], [3, 4, 5]])
+
+    @patch.dict(os.environ, HISPARSE_INDEXER_QUEUE="0")
+    def test_graph_config_accepts_only_explicit_local_mapping(self):
+        check = self.coord.DataSystemCoordinator.mapped_budget
+        cfg = dict(local=dict(host="local", port=1), mapped_history_bytes=4096)
+        self.assertEqual(check(cfg, graph=True), 4096)
+        for change in (
+            dict(owner=dict(host="remote", port=1)),
+            dict(read_transport={}),
+            dict(pd_handoff_secret_env="TEST"),
+            dict(rh2d_mode="required"),
+            dict(mapped_history_bytes=True),
+            dict(mapped_history_bytes=0),
+        ):
+            with self.assertRaises(ValueError):
+                check(dict(cfg, **change), graph=True)
+        with patch.dict(os.environ, HISPARSE_INDEXER_QUEUE="1"), self.assertRaises(ValueError):
+            check(cfg)
+        self.assertEqual(check({}), 0)
+
+    def mapped(self, *, private=False):
+        c = self.c
+        if private:
+            c.compatibility_id = None
+        c.num_real_reqs = torch.ones(1, dtype=torch.int32)
+        mapped = load("cpu_dsa_mapped", SRT / "managers/hisparse_mapped.py")
+        c.store = self.sdk.HiSparseStore(self.client, 8 << 20)
+        c.transfer = PageTransfer(c.store)
+        c.mapped_reader = mapped.MappedDSAReader(c, 4 << 20)
+        return c.mapped_reader
+
+    def test_capture_never_uses_unbound_dummy_slots(self):
+        c = self.c
+        with self.assertRaisesRegex(RuntimeError, "requires mapped history"):
+            c.prepare_graph_capture(2)
+        reader = self.mapped()
+        c.prepare_graph_capture(2)
+        self.assertEqual(c.num_real_reqs.item(), 0)
+        with patch.object(reader, "before_forward", wraps=reader.before_forward) as before:
+            c.prepare_decode(1)
+            before.assert_called_once_with()
+        self.assertEqual(c.num_real_reqs.item(), 1)
+
+    def test_mapped_full_pages_append_tail_and_slot_reuse(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped()
+        for _ in range(2):
+            c.admit_request_into_staging(req)
+            state = c.requests[0]
+            self.assertEqual(reader.pool.stats()["mapped_history_leases"], 2)
+            table = reader.active[0].table
+            ptr = table.data_ptr()
+            self.assertEqual(reader.tables[0, 0].item(), ptr)
+            self.assertEqual(reader.lengths.tolist(), [5, 0])
+            self.assertEqual(reader.active[0].tail[0, 0].tolist(), [12, 13, 14])
+            first, second, partial = table[0, :3].tolist()
+            c._skip_first_backup[0] = False
+            for n in (7, 8):
+                c._eager_backup_previous_token(None, None, torch.tensor([n]), torch.tensor([0]))
+            self.assertEqual(state.length, 7)
+            self.assertEqual(reader.lengths[0].item(), 7)
+            self.assertEqual(reader.tables[0, 0].item(), ptr)
+            self.assertEqual(table[0, :2].tolist(), [first, second])
+            self.assertNotEqual(table[0, 2].item(), partial)
+            self.assertEqual(table[0, 3].item(), partial)
+            self.assertEqual(reader.pool.stats()["mapped_history_leases"], 3)
+            self.assertEqual(reader.active[0].tail[0, 0].tolist(), [3, 4, 5])
+            c.release_request(req)
+            self.assertEqual(reader.lengths[0], 0)
+            self.assertFalse(reader.tables.any())
+            self.assertEqual(reader.pool.stats()["mapped_history_leases"], 0)
+            self.assertEqual(c.store.window_used, 0)
+            self.assertFalse(reader.active)
+
+    def test_mapped_rejects_before_install_and_releases_admission(self):
+        c = self.c
+        reader = self.mapped(private=True)
+        reader.pool.budget = 1
+        with self.assertRaises(BufferError):
+            c.admit_request_into_staging(self.req(1))
+        self.assertFalse(reader.active)
+        self.assertFalse(c.requests)
+        self.assertFalse(reader.tables.any())
+        self.assertEqual(c.store.window_used, 0)
+
+    def test_mapped_append_failure_stops_replay_but_allows_drain(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        c._skip_first_backup[0] = False
+        with patch.object(reader.pool, "bind_addresses", side_effect=BufferError):
+            with self.assertRaises(BufferError):
+                c._eager_backup_previous_token(None, None, torch.tensor([7]), torch.tensor([0]))
+        with self.assertRaisesRegex(RuntimeError, "update failed"):
+            c.prepare_decode(1)
+
+    def defer_release(self, req):
+        stream = Mock()
+        event = stream.record_event.return_value
+        event.query.return_value = False
+        with patch.object(self.c, "decode_producer_stream", stream):
+            self.c.release_request(req)
+        stream.record_event.assert_called_once_with()
+        stream.synchronize.assert_not_called()
+        return event
+
+    def test_mapped_stream_handoff_orders_only_the_previous_consumer(self):
+        reader = self.mapped(private=True)
+        first, second, third, producer = (Mock() for _ in range(4))
+        reader.stream = first
+        with (
+            patch.object(reader.pool, "cuda", True),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "current_stream", side_effect=[second, second, third]),
+        ):
+            reader.before_forward()
+            reader.before_forward()
+            reader._fence(producer)
+        second.wait_stream.assert_called_once_with(first)
+        self.assertEqual(
+            [args.args[0] for args in third.wait_stream.call_args_list],
+            [second, producer],
+        )
+        self.assertIs(reader.stream, third)
+        for stream in (first, second, third, producer):
+            stream.synchronize.assert_not_called()
+
+    def test_mapped_retirement_rebind_preserves_prior_generation(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        prior = c.requests[0]
+        old = reader.active[0]
+        event = self.defer_release(req)
+        event.synchronize.assert_not_called()
+        self.assertTrue(prior.pages)
+        self.assertTrue(old.leases)
+        self.assertFalse(reader.active or c.requests)
+        self.assertEqual(reader.stats()["retiring_requests"], 1)
+        self.assertEqual(reader.stats()["device_tail_bytes"], old.tail.nbytes)
+        c.admit_request_into_staging(req)
+        current = reader.active[0]
+        self.assertNotEqual(current.table.data_ptr(), old.table.data_ptr())
+        self.assertEqual(reader.stats()["mapped_history_leases"], 4)
+        self.assertEqual(reader.tables[0, 0].item(), current.table.data_ptr())
+        event.query.return_value = True
+        c.prepare_decode(1)
+        event.synchronize.assert_not_called()
+        self.assertFalse(prior.pages or old.leases or reader.retired)
+        self.assertEqual(reader.stats()["mapped_history_leases"], 2)
+        self.assertEqual(reader.tables[0, 0].item(), current.table.data_ptr())
+        c.release_request(req)
+        self.assertEqual(c.store.window_used, 0)
+
+    def test_mapped_retirement_pressure_waits_only_for_oldest_then_closes(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        events = []
+        for _ in range(3):
+            c.admit_request_into_staging(req)
+            events.append(self.defer_release(req))
+        events[0].synchronize.assert_called_once_with()
+        events[1].synchronize.assert_not_called()
+        events[2].synchronize.assert_not_called()
+        self.assertEqual(reader.stats()["retire_waits"], 1)
+        self.assertEqual(reader.stats()["peak_retiring_requests"], reader.retire_limit)
+        self.assertEqual(reader.stats()["mapped_history_leases"], 4)
+        with patch.object(CPUKernel, "destroy", create=True):
+            c.destroy()
+        for event in events:
+            event.synchronize.assert_called_once_with()
+        self.assertEqual(reader.stats()["mapped_history_leases"], 0)
+        self.assertEqual(reader.stats()["retired_requests"], 3)
+        self.assertFalse(reader.retired or self.client.objects)
+
+    def test_mapped_budget_retries_after_pending_release(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        event = self.defer_release(req)
+        acquire = reader.pool.bind_addresses
+
+        def limited(store, refs):
+            if reader.retired:
+                raise BufferError("pending mapped history")
+            return acquire(store, refs)
+
+        with patch.object(reader.pool, "bind_addresses", side_effect=limited) as bind:
+            c.admit_request_into_staging(req)
+        self.assertEqual(bind.call_count, 2)
+        event.synchronize.assert_called_once_with()
+        self.assertEqual(reader.stats()["mapped_history_leases"], 2)
+        c.release_request(req)
+        self.assertEqual(c.store.window_used, 0)
+
+    def test_mapped_unknown_completion_quarantines_request_and_lease(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        state = c.requests[0]
+        event = self.defer_release(req)
+        event.query.side_effect = RuntimeError("device lost")
+        with self.assertRaises(DrainError):
+            c.prepare_decode(1)
+        self.assertTrue(reader.quarantined and state.pages)
+        self.assertEqual(reader.stats()["mapped_history_leases"], 2)
+        self.assertIs(reader.retired[0].state, state)
+        self.assertGreater(c.store.window_used, 0)
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            c.prepare_decode(1)
+
+    def test_mapped_rejects_foreign_thread_before_scheduling_release(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.assertRaisesRegex(RuntimeError, "scheduler thread"):
+                executor.submit(c.release_request, req).result()
+        self.assertIn(0, c.requests)
+        self.assertEqual(reader.stats()["mapped_history_leases"], 2)
+        c.release_request(req)
+
+    def test_mapped_failed_drain_keeps_aliases_and_lease(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped(private=True)
+        c.admit_request_into_staging(req)
+        stream = Mock()
+        stream.record_event.side_effect = RuntimeError("device still reading")
+        c.decode_producer_stream = stream
+        with self.assertRaises(DrainError):
+            c.release_request(req)
+        self.assertTrue(reader.quarantined)
+        self.assertIn(0, reader.active)
+        self.assertIn(0, c.requests)
+        self.assertTrue(reader.active[0].leases)
+        self.assertGreater(c.store.window_used, 0)
+
+    @unittest.skipUnless(os.getenv("TRITON_INTERPRET") == "1", "set TRITON_INTERPRET=1")
+    def test_mapped_real_miss_buffers_and_device_failure_mask(self):
+        c, req = self.c, self.req(0)
+        reader = self.mapped()
+        c.admit_request_into_staging(req)
+        name = "sglang.srt.managers.hisparse_mapped_kernels"
+        if name in sys.modules:
+            self.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+        else:
+            self.addCleanup(sys.modules.pop, name, None)
+        load(name, SRT / "managers/hisparse_mapped_kernels.py")
+        selected = torch.tensor([[1, 4], [0, 0]], dtype=torch.int64)
+        with patch.object(c, "_apply_plan", side_effect=AssertionError("host plan")):
+            for _ in range(2):
+                c.kv_layers[0][9:11].zero_()
+                c.swap_in_selected_pages(torch.tensor([0, 1]), torch.tensor([6, 0]), selected, 0)
+                self.assertEqual(c.kv_layers[0][9:11].tolist(), [[3, 4, 5], [12, 13, 14]])
+        targets = torch.tensor([[11, 12], [9, 10]], dtype=torch.int32)
+        counts = torch.tensor([2, 9], dtype=torch.int32)
+        result = targets.clone()
+        args = (torch.tensor([0, 999]), c.num_real_reqs, counts, selected, targets, result)
+        reader.consume((0,), *args)
+        self.assertEqual(c.kv_layers[0][11:13].tolist(), [[3, 4, 5], [12, 13, 14]])
+        before = c.kv_layers[0].clone()
+        for error in ("conflict", "outside", "unbound", "count", "slot", "destination"):
+            reader.status.zero_()
+            reader.owners.zero_()
+            result.fill_(42)
+            counts[0] = 3 if error == "count" else 2
+            args[0][0] = 1 if error == "slot" else 0
+            targets[0, 0] = 12 if error == "conflict" else -1 if error == "destination" else 11
+            selected[0, 0] = 5 if error == "outside" else 1
+            if error == "unbound":
+                reader.active[0].table[0, 0] = 0
+            with self.assertRaisesRegex(RuntimeError, "mapped HiSparse plan failed"):
+                reader.consume((0,), *args)
+            self.assertTrue((result == -1).all())
+            self.assertTrue(torch.equal(c.kv_layers[0], before))
+        c.release_request(req)
+        self.assertEqual(c.store.window_used, 0)
 
     def test_only_public_prefixes_require_candidate_sdk(self):
         c = self.coord

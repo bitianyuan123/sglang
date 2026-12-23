@@ -1,4 +1,4 @@
-"""DataSystem backing pages for the eager, single-step CUDA DSA coordinator."""
+"""DataSystem backing pages for the single-step CUDA DSA coordinator."""
 
 from __future__ import annotations
 
@@ -109,9 +109,51 @@ class _RequestPages:
 class DataSystemCoordinator(HiSparseCoordinator):
     plan_only = True
     handoff = None
+    mapped_reader = None
+    indexer_queue = None
+    _use_indexer_queue = False
+
+    @staticmethod
+    def mapped_budget(params, *, graph=False):
+        budget = params.get("mapped_history_bytes", 0)
+        if type(budget) is not int or budget < 0:
+            raise ValueError("mapped_history_bytes must be a nonnegative byte budget")
+        if not budget:
+            if graph:
+                raise ValueError(
+                    "DataSystem HiSparse requires --disable-cuda-graph or local mapped_history_bytes"
+                )
+            return 0
+        local = params.get("local", {})
+        if (
+            params.get("backend", "datasystem") != "datasystem"
+            or not local.get("host")
+            or not local.get("port")
+            or local.get("service_discovery") is not None
+            or params.get("owner", local) != local
+            or params.get("rh2d_mode", "staged") != "staged"
+            or any(
+                key in params
+                for key in (
+                    "rh2d_provider",
+                    "read_transport",
+                    "row_cache",
+                    "host_cache",
+                    "pd_handoff_secret_env",
+                )
+            )
+            or os.getenv("HISPARSE_INDEXER_QUEUE", "0") != "0"
+        ):
+            raise ValueError("mapped history needs local DataSystem and a dedicated reader")
+        return budget
 
     def __init__(self, *, datasystem, **kwargs):
         params = dict(datasystem)
+        budget = self.mapped_budget(params)
+        params.pop("mapped_history_bytes", None)
+        queue = os.getenv("HISPARSE_INDEXER_QUEUE", "0")
+        if queue not in ("0", "1"):
+            raise ValueError("expected HISPARSE_INDEXER_QUEUE=0 or 1")
         pool = kwargs["token_to_kv_pool_allocator"].get_kvcache()
         if (
             torch.version.hip
@@ -186,9 +228,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 if self.compatibility_id
             ]
         )
-        if self.store.window_bytes < largest_page:
+        if self.store.window_bytes < largest_page + budget:
             raise ValueError(
                 f"DataSystem window must hold one page ({largest_page} bytes)"
+                f" plus mapped history ({budget} bytes)"
             )
         self.shards = {f"kv{i}" for i in self.kv_layers} | {
             f"index{i}" for i in self.index_layers
@@ -206,6 +249,12 @@ class DataSystemCoordinator(HiSparseCoordinator):
             self._miss_count = torch.empty(
                 shape[0], dtype=torch.int32, device=self.device
             )
+
+        self._use_indexer_queue = queue == "1"
+        if budget:
+            from sglang.srt.managers.hisparse_mapped import MappedDSAReader
+
+            self.mapped_reader = MappedDSAReader(self, budget)
 
     def _prefix_keys(self, req, limit):
         if (
@@ -601,6 +650,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 keys=keys,
                 logical_rows=logical_rows[state.length :],
             )
+            if self.mapped_reader is not None:
+                self.mapped_reader.admit(slot, state, rows, tensors)
         except DrainError:
             self._undrained_holds.append(state)
             raise
@@ -727,6 +778,19 @@ class DataSystemCoordinator(HiSparseCoordinator):
             self._apply_plan(plan, layer)
 
     @requires_healthy_device
+    def prepare_graph_capture(self, batch_size: int) -> None:
+        if self.mapped_reader is None:
+            raise RuntimeError("DataSystem graph capture requires mapped history")
+        # Dummy slots have no lease. Replay writes raw_bs before the kernel runs.
+        self.num_real_reqs.zero_()
+
+    @requires_healthy_device
+    def prepare_decode(self, batch_size: int) -> None:
+        super().prepare_decode(batch_size)
+        if self.mapped_reader is not None:
+            self.mapped_reader.before_forward()
+
+    @requires_healthy_device
     def _eager_backup_previous_token(
         self, seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
     ):
@@ -745,6 +809,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
         rows = self.req_to_device_buffer[list(slots), hot].tolist()
         for (slot, pos), src in zip(pending, rows):
             self._write_rows(self.requests[slot], pos, [src], self.kv_layers, decode=True)
+            if self.mapped_reader is not None:
+                self.mapped_reader.append(slot, self.requests[slot], src, self.kv_layers)
             self.req_to_host_pool[slot, pos] = pos
 
     def _apply_plan(self, plan, layer):
@@ -786,12 +852,41 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 layer_id,
                 record_plan=True,
             )
-            mask = self._plan_columns < self._miss_count[:n, None]
-            positions = req_pool_indices[:, None].expand(-1, self.top_k)
-            plan = torch.stack(
-                (positions, self._miss_src[:n], self._miss_dst[:n]), dim=-1
-            )[mask].tolist()
-        except RuntimeError as exc:
+            if not n:
+                return result
+            if self.mapped_reader is not None:
+                self.mapped_reader.consume(
+                    (layer_id, *self._prefetch_groups.get(layer_id, ())),
+                    req_pool_indices,
+                    self.num_real_reqs,
+                    self._miss_count[:n],
+                    self._miss_src[:n],
+                    self._miss_dst[:n],
+                    result,
+                )
+                return result
+            if self._use_indexer_queue:
+                if self.indexer_queue is None:
+                    from hisparse_onload.indexer_queue import IndexerQueue
+
+                    self.indexer_queue = IndexerQueue(
+                        self.device, self.req_to_host_pool.shape[0], self.top_k
+                    )
+                plan = self.indexer_queue.export(
+                    self._miss_src[:n],
+                    self._miss_dst[:n],
+                    self._miss_count[:n],
+                    slots=req_pool_indices,
+                )
+            else:
+                mask = self._plan_columns < self._miss_count[:n, None]
+                positions = req_pool_indices[:, None].expand(-1, self.top_k)
+                plan = torch.stack(
+                    (positions, self._miss_src[:n], self._miss_dst[:n]), dim=-1
+                )[mask].tolist()
+        except DrainError:
+            raise
+        except Exception as exc:
             raise DrainError("CUDA did not confirm the HiSparse miss plan") from exc
         try:
             self._apply_plan(plan, layer_id)
@@ -834,6 +929,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
     @requires_healthy_device
     def release_request(self, req):
         slot = req.kv.req_pool_idx
+        if self.mapped_reader is not None and self.mapped_reader.drop(
+            slot, self.decode_producer_stream, self.requests.get(slot)
+        ):
+            self.requests.pop(slot, None)
         super().release_request(req)
         self.cancel_pd_receive(req)
         state = self.requests.get(slot)
@@ -853,15 +952,24 @@ class DataSystemCoordinator(HiSparseCoordinator):
     def _destroy_drained(self):
         if self.handoff:
             self.handoff.close()
-        for state in list(self.requests.values()):
-            state.release_drained()
+        for slot, state in list(self.requests.items()):
+            if self.mapped_reader is None or not self.mapped_reader.drop(
+                slot, self.decode_producer_stream, state
+            ):
+                state.release_drained()
         self.requests.clear()
+        if self.mapped_reader is not None:
+            self.mapped_reader.poll(drain=True)
         for prefix in self._pd_prefixes.values():
             for hold in prefix:
                 hold.release()
         self._pd_prefixes.clear()
         if self.transfer.profile:
             logger.info("DataSystem HiSparse transfers %s", self.transfer.stats())
+            if self.mapped_reader is not None:
+                logger.info("DataSystem HiSparse mappings %s", self.mapped_reader.stats())
+            if self.indexer_queue is not None:
+                logger.info("DataSystem HiSparse exports %s", self.indexer_queue.counts)
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()

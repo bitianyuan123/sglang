@@ -122,7 +122,8 @@ Example: `--hisparse-config='{"top_k": 2048, "device_buffer_size": 6144, "host_t
 
 For single-step CUDA DSA with contiguous MLA rows and unpooled index keys, you
 can use DataSystem to back historical KV. Enable HiSparse with
-`--disable-radix-cache` and `--disable-cuda-graph`. Install `hisparse-onload`
+`--disable-radix-cache`. Use `--disable-cuda-graph` unless you explicitly
+configure local mapped history as described below. Install `hisparse-onload`
 and a Yuanrong DataSystem SDK providing `HiSparseStore.prefix_candidate` on
 the serving hosts. Add a `datasystem` object to your existing
 `--hisparse-config` JSON. Replace the endpoints with your local reader and
@@ -157,6 +158,76 @@ needs a verified device-read provider for the CUDA destination. Decode fails
 if the provider cannot deliver the selected rows directly. The separate
 HiCache storage plugin opens a host-only session even when you reuse this
 configuration. Its whole-page reads always return CPU buffers.
+
+#### DataSystem Indexer and CUDA Graph
+
+Rebuild the R9 CUDA copy library and set `HISPARSE_OPS_LIBRARY` to its absolute
+path. The DSA backend calls `swap_in_selected_pages` with the real Indexer
+output. The existing CUDA LRU kernel selects the resident slots and records
+only misses as `(request slot, logical row, physical destination)`. The
+following options are mutually exclusive. Both default to off.
+
+* In eager mode set `HISPARSE_INDEXER_QUEUE=1` for staged or required reads.
+  A queue owned by the decode thread exports a count per request and the
+  selected pairs via pinned memory. Requests with zero misses issue no read.
+  One CUDA event wait and the Python scoped read/lease logic remain per
+  anchor layer. Enable `HISPARSE_PROFILE=1` to log export counters and timing
+  at shutdown. Compare against `HISPARSE_INDEXER_QUEUE=0` on the same trace.
+* For trusted local DataSystem shared memory, use a dedicated worker session,
+  omit `owner` or set it equal to `local`, and set `mapped_history_bytes` in
+  `datasystem`. Start with `"mapped_history_bytes": 33554432` alongside the
+  64 MiB window in the example for a small test. Leave the queue disabled,
+  set `HISPARSE_PRIVATE_TAIL_BYTES=0` and omit host/row caches, P/D handoff,
+  external read transports and device providers. Only staged local history
+  supports this option. First test in eager mode, then remove
+  `--disable-cuda-graph` to enable the experimental graph path.
+
+Mapping holds immutable history leases until request release. Size the
+budget for live leases and page-aligned CUDA registrations. Reserve additional
+`window_bytes` for writes, including parallel writes and index keys.
+Admission fails if the required SHM aliases or budget are unavailable.
+Each active slot has a device address table per layer and up to one partial
+page per layer in extra HBM. A committed append updates the partial page,
+or installs a mapped alias when the page fills. Registration, writeback,
+publication and retirement take place outside capture.
+
+Capture masks dummy requests. Replay supplies the real batch size and reads
+the current slot tables on device. The gather validates count, row, source
+binding and unique physical destinations before writing. A sticky device
+fault masks the indices and triggers an asynchronous assertion. Discard the
+failed batch and restart the worker. Unconfirmed stream drain retains
+leases. Never reuse those addresses.
+
+The scheduler thread orders table updates and decode on a single stream
+at a time. A stream change inserts a device wait. On release the stream
+waits for the last producer, clears the slot and records an event. A new
+request can reuse the slot with a fresh table. The old table, device tail,
+leases and request owner remain together until the event completes. Only
+then can the reader unregister memory and close the owner. Check
+`retiring_requests`, `peak_retiring_requests` and `retire_waits`. The FIFO
+holds at most 32 generations or the number of request slots, whichever is
+smaller. At capacity the reader waits for the oldest event. On a mapping
+budget failure it drains pending events and retries once. Shutdown drains
+all remaining generations. Unregistration and SDK close still run on the
+scheduler thread, so measure them separately from CUDA event waits.
+
+With the R9 workspace and matching B089 or mainline SDK on `PYTHONPATH`,
+run the following from the SGLang checkout.
+
+```bash
+TRITON_INTERPRET=1 python3 -m pytest -q test/manual/mem_cache/test_hisparse_datasystem_cpu.py
+HISPARSE_TEST_DEVICE=cuda python3 -m pytest -q -rs test/manual/mem_cache/test_hisparse_datasystem_graph.py
+```
+
+The second test requires a CUDA host and the SGLang JIT dependencies. It
+uses isolated mmap objects, checks the real CUDA miss plan against the eager
+queue and replays one graph after rebinding the same slot. It does not start
+a live worker. For service acceptance, run a supported DSA model and real
+local workers with the same prompt, deterministic sampling and generated
+length in each mode. Include hot hits, cold misses, padded batches, a full
+page crossing and reuse of a released slot. Verify output tokens, miss counts,
+lease reclamation, peak registered bytes and p99. Confirm capture and replay
+in the runner trace. Record skipped CUDA or model tests separately.
 
 ### Shared-index prefetch (automatic)
 
