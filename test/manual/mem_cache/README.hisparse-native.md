@@ -36,6 +36,33 @@ requires a dedicated same-Worker reader with native READ off. The optional
 `HISPARSE_INDEXER_QUEUE=1` exports actual misses and does not change the
 transport owner. An enabled queue alone does not establish graph safety.
 
+## Batching a shared index group
+
+A single layer already submits the missing pages of several requests via
+`gather_scoped`. For a real `_prefetch_groups` entry, set
+`HISPARSE_BATCH_SHARED_LAYERS=1` before startup to combine the anchor and
+followers in the same read batch. The default is 0. The option requires
+scoped staged reads (`HISPARSE_SCOPED_READS=1`, enabled for native READ by
+default) without an extra host or staged page cache. The mapped-history
+reader has its own submission path.
+
+`_run_swap_in_kernel` exports one miss plan. The page source groups positions
+once by request and page, validates destinations against every layer and
+uses the original request-bound handle for each read. Each layer keeps
+its own target tensor. The coordinator makes the group ready only after
+all copies succeed. A recoverable failure invalidates the planned rows.
+A failed DMA drain blocks slot reuse until the worker is restarted.
+
+For a paired comparison use two or more requests and layers sharing an
+index. Keep the plan and output bytes identical. With
+`HISPARSE_PROFILE=1`, check `read_scoped_multi_target_chunks` and
+`read_scoped_multi_targets`, then count actual SDK calls, native posts and
+completion waits. Window splits and mutable tails can still separate
+batches. Report decode p50 and p99 with the group enabled and disabled.
+Single-layer Lab playback cannot establish multi-layer coverage.
+`TestHostOnload.test_two_requests_and_shared_layers_use_one_read` checks
+the two-request, two-layer case with an in-memory Worker endpoint.
+
 ## Tests
 
 From the SGLang root with CPU PyTorch and the matching shared package
@@ -249,3 +276,11 @@ Check `prefill_sdk.write_data_created_bytes` against
 `decode_transfer.seal_borrowed_bytes` should equal this value and
 `sdk.write_decode_identity_keys` should be two. Verify immediate reads at
 steps 64 and 128, all indexer page positions and final grant release.
+
+When a request closes, `DeferredSeals.drain_store` waits for every
+pending layer written to its private store. Other requests retain their
+own page tables and access rights. Worker teardown, observed seal
+failures and older adapters still drain the complete queue. Compare
+`HISPARSE_ASYNC_SEAL_WORKERS=1` and `2` at fixed depth. A single worker
+can still delay independent commits that have not started. Include
+backpressure, per-request release and final teardown in latency results.

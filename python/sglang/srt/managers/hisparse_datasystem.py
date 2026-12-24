@@ -757,9 +757,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
         except Exception as exc:
             raise DrainError("CUDA did not confirm the HiSparse miss plan") from exc
         try:
-            self._apply_plan(plan, layer_id)
-            for skip in self._prefetch_groups.get(layer_id, ()):
-                self._apply_plan(plan, skip)
+            followers = self._prefetch_groups.get(layer_id, ())
+            if followers and self._page_source.batch_layers:
+                self._page_source.gather(self.requests, plan, layer_id, followers)
+            else:
+                self._apply_plan(plan, layer_id)
+                for skip in followers:
+                    self._apply_plan(plan, skip)
         except DrainError:
             raise
         except Exception:

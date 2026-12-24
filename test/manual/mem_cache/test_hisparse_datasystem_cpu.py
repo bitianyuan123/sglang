@@ -942,6 +942,43 @@ class TestHostOnload(unittest.TestCase):
                     state.close()
         self.assertEqual(c.transfer.stats().get("seal_submitted", 0), 0)
 
+    @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="24",
+        HISPARSE_ASYNC_SEAL_DEPTH="2",
+        HISPARSE_ASYNC_SEAL_WORKERS="2",
+    )
+    def test_release_skips_unrelated_outstanding_seal(self):
+        c = self.c
+        c.transfer = PageTransfer(c.store, profile=True)
+        self.addCleanup(c._write_pipeline.close)
+        for slot in (0, 1):
+            state = c.requests[slot] = c._new_state(str(slot))
+            c._write_rows(state, 0, [0], c.kv_layers, decode=True)
+        first = c.requests[0]
+        entered, allow = Event(), Event()
+        commit = first.owner.store.commit
+
+        def delayed(lease):
+            entered.set()
+            if not allow.wait(5):
+                raise TimeoutError("first seal was not released")
+            return commit(lease)
+
+        with patch.object(first.owner.store, "commit", side_effect=delayed):
+            try:
+                c._write_rows(first, 1, [1], c.kv_layers, decode=True)
+                self.assertTrue(entered.wait(5))
+                c._write_rows(c.requests[1], 1, [2], c.kv_layers, decode=True)
+                c.release_request(self.req(1))
+                self.assertEqual(c.transfer.stats()["seal_confirmed"], 1)
+                self.assertTrue(first.pages[0, 0][1].complete)
+            finally:
+                allow.set()
+            c.release_request(self.req(0))
+        self.assertEqual(c.transfer.stats()["seal_confirmed"], 2)
+        self.assertFalse(c.requests or self.client.objects)
+
     @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2")
     def test_release_waits_for_decode_commit_before_closing_private_owner(self):
         c = self.c
@@ -952,19 +989,20 @@ class TestHostOnload(unittest.TestCase):
         store = state.owner.store
         allow, draining = Event(), Event()
         commit = store.commit
-        drain = c._write_pipeline.seals.drain
+        drain = c._write_pipeline.seals.drain_store
 
         def delayed(lease):
             if not allow.wait(5):
                 raise TimeoutError("commit not released")
             return commit(lease)
 
-        def on_drain():
+        def on_drain(owner):
+            self.assertIs(owner, store)
             draining.set()
-            drain()
+            drain(owner)
 
         with (patch.object(store, "commit", side_effect=delayed),
-              patch.object(c._write_pipeline.seals, "drain", side_effect=on_drain),
+              patch.object(c._write_pipeline.seals, "drain_store", side_effect=on_drain),
               patch.object(state.owner, "close", wraps=state.owner.close) as close,
               ThreadPoolExecutor(1) as worker):
             c._write_rows(state, 1, [1], c.kv_layers, decode=True)
@@ -1264,6 +1302,41 @@ class TestHostOnload(unittest.TestCase):
             c.req_device_buffer_tokens[0, 0, :4].tolist(), [-1, -1, 17, 17]
         )
         self.assertTrue((c.req_device_buffer_tokens[0, 1, :4] == 17).all())
+
+    @patch.dict(os.environ, HISPARSE_BATCH_SHARED_LAYERS="1")
+    def test_two_requests_and_shared_layers_use_one_read(self):
+        c = self.c
+        endpoint = GrantEndpoint()
+        c.store = self.sdk.HiSparseStore(
+            endpoint, 4096, native_read_mode="worker", integrity_mode="standard"
+        )
+        c.transfer = PageTransfer(c.store, profile=True)
+        c.kv_layers[1] = c.kv_layers[0].clone() + 100
+        c._prefetch_groups = {0: [1]}
+        c._is_shared_index_layer = [False, True]
+        c.top_k_device_locs_buffer = c._miss_dst
+        for slot in (0, 1):
+            state = c.requests[slot] = c._new_state(str(slot))
+            self.addCleanup(state.close)
+            c._write_rows(state, 0, [2 * slot, 2 * slot + 1], c.kv_layers)
+
+        def plan(slots, lengths, top, layer, *, record_plan):
+            c._miss_src[:, 0] = top[:, 0]
+            c._miss_dst[:, 0] = torch.tensor([9, 10])
+            c._miss_count.fill_(1)
+            return c._miss_dst
+
+        inputs = torch.tensor([1, 0]), torch.tensor([2, 2]), torch.tensor([[1], [0]])
+        with patch.object(CPUKernel, "_run_swap_in_kernel", side_effect=plan):
+            c.swap_in_selected_pages(*inputs, 0)
+            c.swap_in_selected_pages(*inputs, 1)
+            self.assertEqual(len(endpoint.calls), 1)
+            self.assertEqual(sum(n for _, _, n in endpoint.calls[0][2]), 12)
+            self.assertEqual(c.transfer.stats()["read_scoped_multi_target_chunks"], 1)
+            self.assertEqual(c.transfer.stats()["read_scoped_multi_targets"], 2)
+            for kv in c.kv_layers.values():
+                torch.testing.assert_close(kv[9:11], kv[[3, 0]])
+            self.assertEqual(c.store.window_used, 0)
 
     def test_shared_layer_waits_for_whole_group(self):
         c = self.c

@@ -65,7 +65,10 @@ class RequestPages:
     def close(self):
         try:
             if self.seals is not None:
-                self.seals.drain()
+                if hasattr(self.seals, "drain_store"):
+                    self.seals.drain_store(self.transfer.store)
+                else:
+                    self.seals.drain()
         finally:
             self.release_drained()
 
@@ -106,6 +109,12 @@ class DataSystemPageSource:
     def __init__(self, transfer, row_layout, kv_layers):
         self.transfer = transfer
         self.store = transfer.store
+        self.batch_layers = (
+            os.getenv("HISPARSE_BATCH_SHARED_LAYERS") == "1"
+            and transfer.scoped_reads
+            and transfer.host_cache is None
+            and transfer.staged_cache is None
+        )
         self.kv_layers = kv_layers
         self.row_layout = row_layout
         self.page_size = row_layout.page_rows
@@ -266,13 +275,14 @@ class DataSystemPageSource:
             owner.close()
             raise
 
-    def gather(self, requests, plan, layer):
+    def gather(self, requests, plan, layer, followers=()):
         pipeline = vars(self).get("_write_pipeline")
         if pipeline is not None and pipeline.seals.depth:
             pipeline.seals.poll()
         groups = defaultdict(list)
         targets = {}
-        capacity = self.kv_layers[layer].shape[0]
+        layers = (layer, *followers)
+        capacity = min(self.kv_layers[i].shape[0] for i in layers)
         for slot, source, target in plan:
             state = requests[slot]
             if not 0 <= source < state.length:
@@ -287,10 +297,12 @@ class DataSystemPageSource:
             page, offset = divmod(source, self.page_size)
             groups[slot, page].append((offset, target))
         reads = []
-        for (slot, page), pairs in groups.items():
-            state = requests[slot]
-            transfer, ref = state.pages[layer, page]
-            item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
-            reader = ref if isinstance(ref, PrivateTail) else transfer
-            reads.append((reader, state.request_id, item))
-        gather_scoped(reads, disjoint=True)
+        for index in layers:
+            dst = self.kv_layers[index]
+            for (slot, page), pairs in groups.items():
+                state = requests[slot]
+                transfer, ref = state.pages[index, page]
+                item = (ref, dst, self.row_layout, self.row_layout, pairs)
+                reader = ref if isinstance(ref, PrivateTail) else transfer
+                reads.append((reader, state.request_id, item))
+        gather_scoped(reads, disjoint=not followers)
