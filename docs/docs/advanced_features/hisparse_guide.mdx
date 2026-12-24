@@ -159,6 +159,80 @@ if the provider cannot deliver the selected rows directly. The separate
 HiCache storage plugin opens a host-only session even when you reuse this
 configuration. Its whole-page reads always return CPU buffers.
 
+#### P/D handoff to an independent decode reader
+
+For single-rank, single-step CUDA DSA with NIXL or Mooncake bootstrap, use
+matching model revisions, `compatibility_id`, namespace, authenticated
+DataSystem owner, page layout and disaggregation settings on P and D. Use a
+new bootstrap room for each transfer. Keep `--disable-cuda-graph` enabled.
+The native path still handles the bootstrap, sampling information and up to
+one ingress page. DataSystem delivers the logical history. This option
+currently supports stateless token prompts.
+
+Set these fields inside `datasystem` on both workers. Configure the named
+environment variable from the site's secret manager with the same random
+32-byte hexadecimal key. Do not put the key in the JSON.
+
+```json
+{
+  "pd_handoff_secret_env": "SGLANG_PD_HANDOFF_KEY",
+  "pd_handoff_timeout": 120,
+  "pd_handoff_mode": "adopt"
+}
+```
+
+With no handoff key configured the original disaggregation path is
+unchanged. With a key, `copy` is the compatibility default. It reconstructs
+private KV in the decoder's own namespace before acknowledging the claim.
+`adopt` requires a DataSystem SDK with `ClaimedHandoff.adopt()` and
+`PageTransfer.retain_scoped_reads()` from the shared onload package. The
+mode is bound to the bootstrap ticket. Configure both sides identically.
+
+1. P publishes the completed public prefix plus every private page and
+   indexer role. The sealed handoff includes the ordered public keys, their
+   immutable manifest digest, valid length and page geometry. The producer
+   does not prepare direct READ grants for write-only private objects.
+2. D claims the ticket once, retains the public prefix as one group and
+   validates every role and page. The decoder's own `req_to_token` maps
+   indexer rows. The decoder imports indexes in bounded batches and drops
+   their temporary grants. It then binds public and private KV together.
+   With the direct client transport, size admission for all selected
+   objects, page-aligned bytes and all configured ports. A failed admission
+   must not publish a partial table.
+3. D selects the source for each layer and logical page from local
+   `state.pages`. Only actual misses initiate reads. For a partial final
+   page, `state.pd_tail` retains the original rows and a separate writable
+   version contains the new rows. The first append never reads back the
+   immutable base page. Later decoder-only pages can use the bounded
+   private tail and asynchronous sealing options. New writes, first grants,
+   authorization changes and release can still require communication.
+4. D installs the request only after the adoption receipt is confirmed.
+   P may finish once the status is `adopted` or `released`. The decoder
+   drains transfers and returns physical grants before releasing the
+   adopted source. An uncertain outcome must be reconciled by the same
+   live receiver. Timeout alone cannot reclaim a claimed transfer or
+   elect a new writer.
+
+With preauthorized client READ, compare the default `HISPARSE_PD_JOIN_READS=1`
+against `0`. The former combines adjacent requests with the same destination
+tensor and transfer session, while validating each page in its own scope.
+Retain the same route, access sequence, registration budget and row-cache
+policy. Count the useful bytes, READ submissions and physical port bytes.
+
+For the comparison, record both the startup and steady-state costs. With
+`HISPARSE_PROFILE=1`, the coordinator logs P/D page counts, referenced
+and copied private KV bytes, resolve, index import, grant preparation and
+adoption times. Zero KV copies here covers the decoder's private KV
+import only. Verify the original-pool transport separately on the owner.
+Account for indexer traffic, native ingress and decoder writes.
+
+Run `TRITON_INTERPRET=1 python3 -m pytest -q -rs test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k pd`
+with the matching SDK and the shared R9 checkout on `PYTHONPATH`. The
+214-row case reassigns local indexer locations, hands off two public pages,
+one private page and a 22-row tail, then appends 128 times. The client
+test simulates two rails and both staged and direct destinations on CPU.
+These checks do not exercise a real model, URMA hardware or CUDA DMA.
+
 #### DataSystem Indexer and CUDA Graph
 
 Rebuild the R9 CUDA copy library and set `HISPARSE_OPS_LIBRARY` to its absolute

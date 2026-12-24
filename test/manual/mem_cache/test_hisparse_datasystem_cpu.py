@@ -7,6 +7,7 @@ import sys
 import unittest
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event
@@ -1250,6 +1251,410 @@ class TestHostOnload(unittest.TestCase):
             peer.mem_pool_device.index_key_bytes_per_token = 1
             peer.mem_pool_host = SimpleNamespace(available_size=lambda: 2)
         return source, dest
+
+    def adopt_peers(self, *, length=5, public=True):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        for peer, req in ((p, a), (d, b)):
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode="adopt")
+            req.skip_radix_cache_insert = not public
+            req.origin_input_ids = array("q", range(length))
+            req.kv.kv_allocated_len = length
+        self.assertEqual(
+            d.prepare_pd_receive(b, length, allow_prefix=True), p.page_size
+        )
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        ticket, nonce, _ = d.handoff.receivers[d.handoff.key(b)]
+        claim = d.store.claim_handoff(ticket, nonce)
+        return p, d, a, b, claim
+
+    def test_pd_adopt_reference_table_and_first_append_avoid_kv_copy(self):
+        p, d, a, b, claim = self.adopt_peers()
+        self.assertEqual(claim.metadata["schema"], "sglang-dsa-adopt-v2")
+        self.assertEqual(len(claim.metadata["public"]), 2)
+        self.assertEqual(claim.metadata["tail_rows"], 1)
+        old = claim.shards["2/kv0"]
+        d.kv_layers[0].fill_(234)
+        d.index_layers[0].fill_(155)
+        d.req_to_token_pool.req_to_token = torch.arange(16).expand(2, -1).clone()
+        d.req_to_token_pool.req_to_token[1, :5] = torch.arange(6, 11)
+        client = p.store._writer
+        with (
+            patch.object(
+                client, "get_read_only_buffers", wraps=client.get_read_only_buffers
+            ) as get,
+            patch.object(
+                d.transfer, "retain_scoped_reads", wraps=d.transfer.retain_scoped_reads
+            ) as bind,
+        ):
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertEqual(bind.call_count, 2)
+            state = d.requests[1]
+            self.assertEqual(state.pages[0, 2][1], old)
+            self.assertIs(state.pages[0, 2][0].store, claim.store)
+            self.assertEqual(p.store.handoff_status(claim.ticket), "adopted")
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertTrue(client.exist([old.key])[0])
+            self.assertEqual(d.index_layers[0][5].tolist(), [8, 155, 10, 155])
+            self.assertTrue(torch.equal(d.index_layers[0][3:5], p.index_layers[0][:2]))
+            d._write_rows(state, 5, [0], d.kv_layers, decode=True)
+            self.assertNotEqual(state.pages[0, 2][1], old)
+            self.assertEqual(state.pd_tail[0][1], old)
+            self.assertNotIn(
+                old.key, [k for args, _ in get.call_args_list for k in args[0]]
+            )
+        with (
+            patch.object(d.store, "claim_handoff", side_effect=AssertionError),
+            patch.object(d.store, "resolve_snapshot", side_effect=AssertionError),
+        ):
+            for _ in range(128):
+                d._apply_plan([(1, 3, 7), (1, 4, 8), (1, 5, 9)], 0)
+        self.assertTrue(torch.equal(d.kv_layers[0][7:9], p.kv_layers[0][3:5]))
+        self.assertTrue(torch.equal(d.kv_layers[0][9], d.kv_layers[0][0]))
+        self.assertEqual(d.handoff.stats["private_kv_copy_bytes"], 0)
+        self.assertEqual(d.handoff.stats["private_kv_referenced_bytes"], 6)
+        d.release_request(b)
+        self.assertFalse(client.exist([old.key])[0])
+        self.assertEqual(p.store.handoff_status(claim.ticket), "released")
+        self.assertFalse(any(client.refcounts.values()))
+
+    def test_pd_adopt_private_full_pages_and_lost_response(self):
+        p, d, a, b, claim = self.adopt_peers(length=9, public=False)
+        self.assertFalse(claim.metadata["public"])
+        adopt = claim.adopt
+
+        def lost():
+            adopt()
+            raise OSError("response lost")
+
+        with patch.object(claim, "adopt", side_effect=lost):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+        self.assertNotIn(1, d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        d.handoff.receipts[d.handoff.key(b)].retry_at = 0
+        with patch.object(
+            d.transfer, "retain_scoped_reads", side_effect=AssertionError
+        ):
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(len(d.requests[1].pages), 5)
+        d._apply_plan([(1, 0, 9), (1, 7, 10), (1, 8, 11)], 0)
+        torch.testing.assert_close(d.kv_layers[0][9:12], p.kv_layers[0][[0, 7, 8]])
+        d.release_request(b)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_public_only_and_release_before_prefill_poll(self):
+        p, d, a, b, claim = self.adopt_peers(length=4)
+        self.assertEqual(len(claim.shards), 0)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertFalse(d.requests[1].pd_tail)
+        d._apply_plan([(1, 0, 10), (1, 3, 11)], 0)
+        torch.testing.assert_close(d.kv_layers[0][10:12], p.kv_layers[0][[0, 3]])
+        d.release_request(b)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_bad_manifest_or_preparation_rolls_back_before_install(self):
+        for fault in ("digest", "index", "bind", "overlap"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                p, d, a, b, claim = self.adopt_peers()
+                with ExitStack() as stack:
+                    if fault == "overlap":
+                        d.req_to_token_pool.req_to_token = torch.zeros_like(
+                            d.req_to_token_pool.req_to_token
+                        )
+                    if fault == "digest":
+                        claim.metadata["public_digest"] = "not-the-offered-generation"
+                    if fault == "index":
+                        stack.enter_context(
+                            patch.object(
+                                d.transfer,
+                                "gather_batch",
+                                side_effect=RuntimeError("bad index"),
+                            )
+                        )
+                    if fault == "bind":
+                        stack.enter_context(
+                            patch.object(
+                                d.transfer,
+                                "retain_scoped_reads",
+                                side_effect=[lambda: None, BufferError("no grants")],
+                            )
+                        )
+                    done, error = d.accept_pd_snapshot(b)
+                    self.assertTrue(done)
+                    self.assertIsNotNone(error)
+                self.assertNotIn(1, d.requests)
+                self.assertEqual(p.store.handoff_status(claim.ticket), "aborted")
+                self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+                self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_drain_grants_before_source_retirement(self):
+        p, d, a, b, _ = self.adopt_peers(public=False)
+        releases = []
+
+        def retain(items):
+            guards = [scope.acquire_cached_read_guard(ref) for scope, ref in items]
+
+            def release():
+                releases.append(len(guards))
+                for guard in guards:
+                    guard.release()
+
+            return release
+
+        with patch.object(d.transfer, "retain_scoped_reads", side_effect=retain):
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(releases, [3])
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        holder = d.requests[1].pd_history.adopted
+        with self.assertRaises(BufferError):
+            holder.release()
+        d.release_request(b)
+        self.assertEqual(releases, [3, 3])
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_cancel_after_confirmation_reclaims_transferred_source(self):
+        p, d, a, b, claim = self.adopt_peers()
+        adopt = claim.adopt
+
+        def lost():
+            adopt()
+            raise OSError("lost")
+
+        with patch.object(claim, "adopt", side_effect=lost):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+        d.cancel_pd_receive(b)
+        d.handoff.detached[d.handoff.key(b)].retry_at = 0
+        d.handoff.reap()
+        self.assertFalse(d.requests)
+        self.assertFalse(d.handoff.detached)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_PRIVATE_TAIL_BYTES="4096",
+        HISPARSE_ASYNC_SEAL_DEPTH="4",
+        HISPARSE_ASYNC_SEAL_WORKERS="2",
+    )
+    def test_pd_adopt_214_then_128_appends_with_remapped_index_and_split_tail(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        client = p.store._writer
+        for c, req in ((p, a), (d, b)):
+            c.store = self.sdk.HiSparseStore(client, 65536)
+            c.transfer = PageTransfer(c.store, profile=True)
+            c.handoff = self.coord.DataSystemPDHandoff(c, "ab" * 32, mode="adopt")
+            c.page_size = 64
+            c.row_layout = RowLayout.linear(64, 3)
+            c.mem_pool_host.available_size = lambda: 64
+            c.req_to_token_pool.req_to_token = torch.arange(512).repeat(2, 1)
+            c.kv_layers = {
+                i: ((torch.arange(1536) + i) % 251).to(torch.uint8).reshape(512, 3)
+                for i in range(2)
+            }
+            c.index_layers = {0: torch.arange(1024).to(torch.uint8).reshape(8, 128)}
+            c.shards = {"kv0", "kv1", "index0"}
+            req.kv.kv_allocated_len = 214
+            req.origin_input_ids = array("q", range(214))
+        d.req_to_token_pool.req_to_token[1, :256] = torch.cat(
+            [torch.arange(q * 64, (q + 1) * 64) for q in [3, 0, 4, 2]]
+        )
+        d.index_layers[0].fill_(222)
+        self.assertEqual(d.prepare_pd_receive(b, 214, allow_prefix=True), 64)
+        allowed = p._prefix_keys(a, 128)
+        with patch.object(p, "_prefix_keys", return_value=allowed):
+            self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        state = d.requests[1]
+        self.addCleanup(d._write_pipeline.close)
+        self.assertEqual(len(state.pages), 8)
+        self.assertEqual(d.handoff.stats["public_pages"], 2)
+        self.assertEqual(d.handoff.stats["private_pages"], 2)
+        for src, dst in enumerate([3, 0, 4]):
+            torch.testing.assert_close(d.index_layers[0][dst], p.index_layers[0][src])
+        for start in (0, 64):
+            torch.testing.assert_close(
+                d.index_layers[0][2, start : start + 22],
+                p.index_layers[0][3, start : start + 22],
+            )
+            self.assertEqual(d.index_layers[0][2, start + 22].item(), 222)
+        # Old and appended values intentionally differ at the logical boundary.
+        d.kv_layers[0][214:342].fill_(91)
+        d.kv_layers[1][214:342].fill_(93)
+        with (
+            patch.object(d.store, "resolve_snapshot", side_effect=AssertionError),
+            patch.object(d.store, "claim_handoff", side_effect=AssertionError),
+        ):
+            for pos in range(214, 342):
+                d._write_rows(state, pos, [pos], d.kv_layers, decode=True)
+                for layer in (0, 1):
+                    d._apply_plan(
+                        [
+                            (1, row, 400 + i)
+                            for i, row in enumerate((5, 80, 174, 213, 214, pos))
+                        ],
+                        layer,
+                    )
+                    torch.testing.assert_close(
+                        d.kv_layers[layer][400:404],
+                        p.kv_layers[layer][[5, 80, 174, 213]],
+                    )
+                    self.assertEqual(
+                        d.kv_layers[layer][404:406].tolist(), [[91 + 2 * layer] * 3] * 2
+                    )
+        self.assertEqual(state.length, 342)
+        d.release_request(b)
+        self.assertEqual(d.transfer.stats().get("write_base_read_bytes", 0), 0)
+        self.assertGreaterEqual(d.transfer.stats()["seal_confirmed"], 2)
+        self.assertFalse(any(client.refcounts.values()))
+
+    def test_pd_client_read_prepares_once_and_releases_both_scopes(self):
+        from hisparse_onload import ReadPolicy
+        from onload_tests.r9_client_loopback import setup
+        from onload_tests.r9_pull_loopback import direct_mock
+
+        for mode, route in (
+            ("staged", "adopt"),
+            ("required", "adopt"),
+            ("staged", "copy"),
+            ("required", "copy"),
+        ):
+            with self.subTest(mode=mode, route=route), direct_mock():
+                self.setUp()
+                channel, reader = setup(mode, source="prepared")
+                p, d = self.handoff_peers()
+                d.store = reader
+                p.store = self.sdk.HiSparseStore(
+                    channel.kv,
+                    4096,
+                    namespace="ds-client-loopback",
+                    rh2d_mode=mode,
+                    integrity_mode="standard",
+                )
+                p.store._hisparse_pull = channel.tx
+                p.store._hisparse_pull_foreground = True
+                a, b = self.req(0), self.req(1)
+                for peer in (p, d):
+                    peer.transfer = PageTransfer(
+                        peer.store, read_policy=ReadPolicy("exact")
+                    )
+                    peer.handoff = self.coord.DataSystemPDHandoff(
+                        peer, "ab" * 32, mode=route
+                    )
+                self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+                self.assertIsNone(p.publish_pd_snapshot(a))
+                self.assertFalse(channel.kv.events)
+                self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+                self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+                kv = (
+                    [("grant", 3)] if route == "adopt" else [("grant", 2), ("grant", 1)]
+                )
+                self.assertEqual(channel.kv.events, [("grant", 3), ("release", 3), *kv])
+                self.assertTrue(
+                    torch.equal(d.index_layers[0][:2], p.index_layers[0][:2])
+                )
+                d._write_rows(d.requests[1], 5, [0], d.kv_layers, decode=True)
+                before = (
+                    list(channel.kv.events),
+                    list(channel.kv.gets),
+                    list(channel.kv.lookups),
+                )
+                metrics = d.transfer.stats()
+                d.kv_layers[0][6:].zero_()
+                for _ in range(128):
+                    d._apply_plan([(1, 1, 8), (1, 4, 9), (1, 5, 10)], 0)
+                self.assertEqual(
+                    before, (channel.kv.events, channel.kv.gets, channel.kv.lookups)
+                )
+                after = d.transfer.stats()
+                for counter in ("pull_selected_bytes", "pull_unique_bytes"):
+                    self.assertEqual(after[counter] - metrics[counter], 128 * 9)
+                calls = (
+                    1
+                    if d.transfer.join_client_reads
+                    else (3 if route == "adopt" else 2)
+                )
+                self.assertEqual(
+                    after["pull_calls"] - metrics["pull_calls"], 128 * calls
+                )
+                torch.testing.assert_close(
+                    d.kv_layers[0][8:11], p.kv_layers[0][[1, 4, 0]]
+                )
+                d.release_request(b)
+                self.assertFalse(channel.kv.imported)
+                self.assertFalse(channel.kv.regions)
+                self.assertFalse(any(channel.kv.refcounts.values()))
+                d.transfer.close_reads()
+
+    def test_pd_adopt_rejected_or_ambiguous_reference_transfer(self):
+        p, d, a, b, claim = self.adopt_peers()
+        with patch.object(claim, "adopt", side_effect=KeyError("no immutable source")):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+        d.handoff.receipts[d.handoff.key(b)].retry_at = 0
+        done, error = d.accept_pd_snapshot(b)
+        self.assertTrue(done)
+        self.assertIn("rejected", error)
+        self.assertFalse(d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_shared_prefix_two_rooms_and_early_retirement(self):
+        p, d = self.handoff_peers()
+        d.store = self.sdk.HiSparseStore(p.store._writer, 8)
+        d.transfer = PageTransfer(d.store)
+        d.req_to_token_pool.req_to_token = torch.arange(16).repeat(2, 1)
+        d.req_to_token_pool.req_to_token[1, :5] += 6
+        for peer in (p, d):
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode="adopt")
+        requests = []
+        for i in range(2):
+            a, b = self.req(0), self.req(i)
+            a.bootstrap_room = b.bootstrap_room = 74321 + i
+            p.kv_layers[0][4].fill_(i + 1)
+            d.prepare_pd_receive(b, 5, allow_prefix=True)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            requests.append(b)
+        self.assertEqual(d.handoff.stats["index_batches"], 4)
+        first, second = d.requests[0], d.requests[1]
+        self.assertEqual(first.pages[0, 0][1], second.pages[0, 0][1])
+        self.assertNotEqual(first.pages[0, 2][1], second.pages[0, 2][1])
+        d._apply_plan([(0, 4, 10), (1, 4, 11)], 0)
+        self.assertEqual(d.kv_layers[0][10:12].tolist(), [[1] * 3, [2] * 3])
+        d.release_request(requests[0])
+        d._apply_plan([(1, 0, 10), (1, 4, 11)], 0)
+        torch.testing.assert_close(d.kv_layers[0][10:12], p.kv_layers[0][[0, 4]])
+        d.release_request(requests[1])
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_uncertain_receipt_never_installs_to_reused_slot(self):
+        p, d, a, b, claim = self.adopt_peers()
+        checked = d.store._checked_record
+
+        def lost(key, record):
+            checked(key, record)
+            if record.get("state") == "adopted":
+                raise OSError("lost reply from DS")
+
+        with patch.object(d.store, "_checked_record", side_effect=lost):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+        self.assertTrue(claim.adoption_pending)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        key = d.handoff.key(b)
+        b.kv.req_pool_idx = 0
+        d.handoff.receipts[key].retry_at = 0
+        done, error = d.accept_pd_snapshot(b)
+        self.assertTrue(done)
+        self.assertIn("slot changed", error)
+        self.assertFalse(d.requests)
+        d.handoff.reap()
+        self.assertFalse(d.handoff.detached)
+        self.assertEqual(p.store.handoff_status(claim.ticket), "released")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
 
     def test_pd_private_tail_ack_and_destination_writer(self):
         p, d = self.handoff_peers()

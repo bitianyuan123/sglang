@@ -65,13 +65,15 @@ class _RequestPages:
     holds: list = field(default_factory=list)
     handoff_key: tuple | None = None
     direct_ready: bool = False
+    pd_history: object | None = None
+    pd_tail: dict = field(default_factory=dict)
     retired: list = field(default_factory=list)
     seals: DeferredSeals | None = None
 
     def drain_retired(self):
         while self.retired:
             transfer, ref = self.retired[-1]
-            if getattr(transfer, "host_cache", None) is not None:
+            if callable(getattr(transfer, "discard_ref", None)):
                 transfer.discard_ref(ref, self.owner.discard)
             else:
                 self.owner.discard(ref)
@@ -86,7 +88,11 @@ class _RequestPages:
 
     def release_drained(self):
         self.seals = None
-        if getattr(self.transfer, "host_cache", None) is not None:
+        if self.pd_history is not None:
+            self.pd_history.release()
+            self.pd_history = None
+            self.pd_tail.clear()
+        if callable(getattr(self.transfer, "discard_host_cache", None)):
             self.transfer.discard_host_cache()
         limit = getattr(self.owner, "max_close_batch_size", None)
         if type(limit) is int:
@@ -170,6 +176,11 @@ class DataSystemCoordinator(HiSparseCoordinator):
         self.compatibility_id = params.pop("compatibility_id", None)
         secret_env = params.pop("pd_handoff_secret_env", None)
         timeout = params.pop("pd_handoff_timeout", 120)
+        mode = params.pop("pd_handoff_mode", "copy")
+        if mode not in ("copy", "adopt") or (mode == "adopt" and secret_env is None):
+            raise ValueError(
+                "pd_handoff_mode requires copy or adopt with a handoff key"
+            )
         if "pd_handoff_secret" in params:
             raise ValueError("configure pd_handoff_secret_env to read the handoff key")
         if secret_env is not None:
@@ -189,7 +200,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     "DataSystem P/D handoff requires compatibility_id and single-rank DSA"
                 )
             self.handoff = DataSystemPDHandoff(
-                self, secret, timeout, namespace=params["namespace"]
+                self, secret, timeout, namespace=params["namespace"], mode=mode
             )
         if self.compatibility_id is not None and (
             not isinstance(self.compatibility_id, str) or not self.compatibility_id
@@ -573,17 +584,30 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     keys = ()
                     continue
             else:
+                # At the handoff boundary only new rows belong to the D writer.
+                split = (
+                    bool(state.pd_tail)
+                    and page == state.pd_prefix_len // self.page_size
+                )
+                first_delta = split and state.length == state.pd_prefix_len
                 layers = (
                     (
                         f"kv{layer}",
                         tensors[layer],
-                        state.pages.get((layer, page), (None, None))[1],
+                        None
+                        if first_delta
+                        else state.pages.get((layer, page), (None, None))[1],
                     )
                     for layer in self.kv_layers
                 )
                 tail_valid = None
-                if decode and offset + count < self.page_size and getattr(transfer, "tail_pool", None):
-                    tail_valid = (1 << (offset + count)) - 1
+                if (
+                    decode
+                    and offset + count < self.page_size
+                    and getattr(transfer, "tail_pool", None)
+                ):
+                    begin = state.pd_prefix_len % self.page_size if split else 0
+                    tail_valid = ((1 << (offset + count)) - 1) ^ ((1 << begin) - 1)
                 shards = self._write_pipeline.write_layers(
                     transfer,
                     op_id,
@@ -595,9 +619,18 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     complete=(
                         decode
                         and offset + count == self.page_size
-                        and not state.direct_ready
-                        and not state.pd_prefix_len
-                        and state.handoff_key is None
+                        and (
+                            (
+                                state.pd_history is not None
+                                and state.pd_history.adopted is not None
+                                and not split
+                            )
+                            or (
+                                not state.direct_ready
+                                and not state.pd_prefix_len
+                                and state.handoff_key is None
+                            )
+                        )
                     ),
                 )
             for layer in self.kv_layers:
@@ -609,7 +642,12 @@ class DataSystemCoordinator(HiSparseCoordinator):
             consumed += count
         for key, (_, ref) in changes.items():
             previous = state.pages.get(key)
-            if previous and previous[1] != ref and not isinstance(previous[1], PrivateTail):
+            if (
+                previous
+                and previous[0] is state.transfer
+                and previous[1] != ref
+                and not isinstance(previous[1], PrivateTail)
+            ):
                 state.retired.append(previous)
         state.pages.update(changes)
         state.length += length
@@ -628,9 +666,18 @@ class DataSystemCoordinator(HiSparseCoordinator):
             except (OSError, RuntimeError, BufferError):
                 logger.warning("Retry HiSparse superseded page cleanup before the next append")
 
-    def _new_state(self, request_id):
+    def _new_state(self, request_id, *, producer=False):
         owner = self.store.private_request()
-        return _RequestPages(owner, self.transfer.for_store(owner.store), request_id)
+        try:
+            transfer = (
+                self.transfer.for_store(owner.store, prepare_writes=False)
+                if producer and getattr(self.transfer, "pull", None) is not None
+                else self.transfer.for_store(owner.store)
+            )
+            return _RequestPages(owner, transfer, request_id)
+        except BaseException:
+            owner.close()
+            raise
 
     def _admit(self, req, rows, tensors, logical_rows):
         slot = req.kv.req_pool_idx
@@ -823,11 +870,18 @@ class DataSystemCoordinator(HiSparseCoordinator):
             if not 0 <= source < state.length:
                 raise ValueError("HiSparse miss points outside committed request rows")
             page, offset = divmod(source, self.page_size)
-            groups[slot, page].append((offset, target))
+            original_tail = (
+                bool(state.pd_tail)
+                and source < state.pd_prefix_len
+                and page == state.pd_prefix_len // self.page_size
+            )
+            groups[slot, page, original_tail].append((offset, target))
         reads = []
-        for (slot, page), pairs in groups.items():
+        for (slot, page, original_tail), pairs in groups.items():
             state = self.requests[slot]
-            transfer, ref = state.pages[layer, page]
+            transfer, ref = (
+                state.pd_tail[layer] if original_tail else state.pages[layer, page]
+            )
             item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
             reader = ref if isinstance(ref, PrivateTail) else transfer
             reads.append((reader, state.request_id, item))
@@ -970,7 +1024,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 logger.info("DataSystem HiSparse mappings %s", self.mapped_reader.stats())
             if self.indexer_queue is not None:
                 logger.info("DataSystem HiSparse exports %s", self.indexer_queue.counts)
-        cache = getattr(self.transfer, "host_cache", None)
-        if cache is not None:
-            cache.close()
+            if self.handoff is not None:
+                logger.info("DataSystem HiSparse P/D %s", dict(self.handoff.stats))
+        self.transfer.close_reads()
         super().destroy()
