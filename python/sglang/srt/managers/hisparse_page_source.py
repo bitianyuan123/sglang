@@ -33,6 +33,25 @@ class RequestPages:
     direct_ready: bool = False
     retired: list = field(default_factory=list)
     seals: DeferredSeals | None = None
+    extent_pages: int = 1
+
+    def extent_count(self, layout, remaining):
+        page_bytes = layout.page_bytes
+        return min(
+            self.extent_pages,
+            remaining // layout.page_rows,
+            min(self.transfer.store.window_bytes, 64 << 20) // page_bytes,
+        )
+
+    def write_extent(self, name, tensor, layout, rows, count):
+        width = layout.page_rows
+        pairs = [
+            list(zip(rows[i : i + width], range(width), strict=True))
+            for i in range(0, count * width, width)
+        ]
+        return self.transfer.write_extent(
+            name, tensor, layout, layout, pairs, layout.page_bytes
+        )
 
     def drain_retired(self):
         while self.retired:
@@ -118,6 +137,29 @@ class DataSystemPageSource:
             page, offset = divmod(start + consumed, self.page_size)
             count = min(length - consumed, self.page_size - offset)
             shared = page < len(keys) and offset == 0 and count == self.page_size
+            if state.extent_pages > 1 and not decode:
+                if shared and published[keys[page]] is None:
+                    # Reuse a verified public prefix. New history is request-private.
+                    keys = ()
+                    shared = False
+                if not shared and not offset:
+                    n = state.extent_count(self.row_layout, length - consumed)
+                    if n > 1:
+                        span = rows[consumed : consumed + n * self.page_size]
+                        if isinstance(span, torch.Tensor):
+                            span = span.tolist()
+                        for layer in self.kv_layers:
+                            refs = state.write_extent(
+                                f"kv{layer}_{page}_{n}",
+                                tensors[layer],
+                                self.row_layout,
+                                span,
+                                n,
+                            )
+                            for i, ref in zip(range(n), refs, strict=True):
+                                changes[layer, page + i] = state.transfer, ref
+                        consumed += n * self.page_size
+                        continue
             transfer = self.transfer if shared else state.transfer
             op_id = keys[page] if shared else f"page{page}_{offset}_{count}"
             sources = rows[consumed : consumed + count]

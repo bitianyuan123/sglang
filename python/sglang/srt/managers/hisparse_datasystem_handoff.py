@@ -177,6 +177,27 @@ class DataSystemPDHandoff:
         if not layouts:
             return refs
 
+        if state.extent_pages > 1:
+            for layer, layout in layouts.items():
+                start = first
+                while start < len(logical):
+                    q = start // c.page_size
+                    name = f"{q}/index{layer}"
+                    n = state.extent_count(layout, len(logical) - start)
+                    rows = logical[start : start + max(1, n) * c.page_size]
+                    source = c.index_layers[layer]
+                    if n > 1:
+                        slices = state.write_extent(name, source, layout, rows, n)
+                        for i, ref in zip(range(n), slices, strict=True):
+                            refs[f"{q + i}/index{layer}"] = ref
+                    else:
+                        pairs = list(zip(rows, range(len(rows))))
+                        refs[name] = state.transfer.write(
+                            name, source, layout, layout, pairs, layout.page_bytes
+                        )
+                    start += len(rows)
+            return refs
+
         def writes():
             for start in pages:
                 rows = logical[start : start + c.page_size]
@@ -214,6 +235,8 @@ class DataSystemPDHandoff:
         logical = logical.tolist()
         keys = c._prefix_keys(req, length)
         state = c._new_state(req.rid)
+        if self.mode == "adopt":
+            state.extent_pages = getattr(c.store, "extent_pages", 1)
         try:
             c._write_rows(
                 state,

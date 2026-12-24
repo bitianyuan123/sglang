@@ -175,3 +175,39 @@ Full prebind plus trusted commit binding must install both grants with
 zero additional native READ or BIND RPCs during decode. Publication and
 release RPCs remain. This isolated test requires zero grant sets at release.
 It deliberately drains and verifies tensors, so measure latency separately.
+
+### Request-private extents
+
+In the HiSparse `datasystem` configuration set `pd_handoff_mode="adopt"`,
+`request_index_format="compact"`, `rh2d_mode="staged"` and
+`extent_pages=16` on both sides. The default `extent_pages=1` preserves
+the existing page publisher. Extent mode first reuses any continuous,
+verified public prefix. Starting at the first absent or mismatched page,
+P stores new history privately. A request that skips prefix insertion can
+use private extents for its full aligned history. Public pages keep their
+own object identities and may outlive P and D.
+
+| Call | Input and processing | Result |
+|---|---|---|
+| `DataSystemPDHandoff.publish` | Translate logical token rows to P's physical KV rows and choose the extent policy for this offer. | One private scope per request. The policy does not change ordinary prefill or decode. |
+| `DataSystemPageSource.append` | Group full private pages by layer. Each `RequestPages.write_extent` supplies a list of page-relative destination rows to a single `PageTransfer.write_extent`. | `state.pages[layer,q]` stores the transfer and the slice. The table and length change only after every layer succeeds. |
+| `_private_pages` | Group full indexer pages by layer, using indexer-specific value and scale offsets. | The offer contains roles `q/kvL` and `q/indexL`. The private suffix can mix parent-backed pages with a single final partial page. |
+| `_install_pages` | Validate the claimed role set and sizes, restore indexers and prepare the distinct inherited KV parents. | D installs its local page table after ACK. It uses its own token and device slots. |
+| `_apply_plan` | Resolve each missing row in the local table. The SDK adds the slice offset to the row interval in the parent. | Precise READ from the parent. Client mode can submit directly with a valid grant. Worker mode keeps the A Worker call. |
+
+An extent contains at most `min(extent_pages, floor(window_bytes / page_bytes), floor(64 MiB / page_bytes))`
+pages of the same layout. A one-page remainder uses ordinary page commits.
+The first D append to a partial page forks the existing tail. The request's
+read grants cover inherited parents through the last DMA completion. A
+failed indexer write aborts publication, and an uncertain DMA drain keeps
+the state quarantined.
+
+Run `test_pd_adopt_live_workers_cold_and_seal` with
+`HISPARSE_PD_COLD_KIND=page` for 128 distinct logical pages, or
+`HISPARSE_PD_COLD_KIND=parent` for 128 distinct physical KV objects.
+The latter uses `128 * extent_pages` pages, with a write window of at least
+`37376 * extent_pages` bytes. The test accepts 1 to 128 pages per extent.
+At 128 the parent sweep uses 584 MiB of main KV plus indexer data and
+working storage. Compare `logical_pages`, `history_objects`, grants,
+readbacks at both seal boundaries and cleanup. Use the page sweep for
+equal-size comparisons. The parent sweep deliberately grows the input.

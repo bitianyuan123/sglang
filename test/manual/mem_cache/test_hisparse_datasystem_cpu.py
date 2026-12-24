@@ -544,6 +544,8 @@ class TestHostOnload(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "pd_handoff_mode=adopt"):
                 c.DataSystemCoordinator(datasystem={"native_read_prebind": "all"}, **args)
+            with self.assertRaisesRegex(ValueError, "pd_handoff_mode=adopt"):
+                c.DataSystemCoordinator(datasystem={"extent_pages": 4}, **args)
             for options in ({}, {"compatibility_id": "v1"}):
                 with self.assertRaisesRegex(RuntimeError, "connect"):
                     c.DataSystemCoordinator(datasystem=options, **args)
@@ -1709,6 +1711,21 @@ class TestHostOnload(unittest.TestCase):
             self.assertFalse(any(endpoint.refcounts.values()))
 
     def test_pd_adopt_live_workers_cold_and_seal(self):
+        self._cold_and_seal(1)
+
+    @unittest.skipIf(
+        os.getenv("HISPARSE_DS_CONFIG"), "select extent_pages in the live configuration"
+    )
+    def test_pd_extent_cold_and_seal(self):
+        self._cold_and_seal(16)
+
+    @unittest.skipIf(
+        os.getenv("HISPARSE_DS_CONFIG"), "use HISPARSE_PD_COLD_KIND=parent"
+    )
+    def test_pd_extent_first_read_each_parent(self):
+        self._cold_and_seal(3, "parent")
+
+    def _cold_and_seal(self, extent_pages, cold_kind="page"):
         p, d = self.adopted_peers()
         config = os.getenv("HISPARSE_DS_CONFIG")
         namespace = f"sg-pd-{uuid4().hex}"
@@ -1725,6 +1742,21 @@ class TestHostOnload(unittest.TestCase):
             env.start()
             self.addCleanup(env.stop)
         rows, pages, steps = 64, 128, 128
+        if config:
+            settings = json.loads(Path(config).read_text())
+            cold_kind = os.getenv("HISPARSE_PD_COLD_KIND", "page")
+            extent_pages = settings.get("extent_pages", 1)
+            if (
+                cold_kind == "parent"
+                and settings["window_bytes"] < extent_pages * rows * 584
+            ):
+                raise ValueError("parent sweep needs a full extent in the write window")
+        if cold_kind not in ("page", "parent") or not 1 <= extent_pages <= 128:
+            raise ValueError(
+                "cold tests require page or parent and 1..128 pages per extent"
+            )
+        if cold_kind == "parent":
+            pages *= extent_pages
         length = pages * rows
         for peer in (p, d):
             if config:
@@ -1741,6 +1773,7 @@ class TestHostOnload(unittest.TestCase):
                     native_read_trusted=True,
                     native_read_prebind="all",
                     native_commit_bind=peer is d,
+                    extent_pages=extent_pages,
                     integrity_mode="standard",
                     profile=True,
                 )
@@ -1775,12 +1808,22 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(d.accept_pd_snapshot(b), (True, None))
         self.addCleanup(lambda: d.release_request(b) if 1 in d.requests else None)
         self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        history = d.requests[1].pages
+        parents = {getattr(ref, "parent", ref).key for _, ref in history.values()}
+        width = min(
+            getattr(p.store, "extent_pages", 1),
+            min(64 << 20, p.store.window_bytes) // (584 * rows),
+        )
+        self.assertEqual(len(parents), (pages + width - 1) // width)
         self.assertTrue(torch.equal(d.index_layers[0], p.index_layers[0]))
         before = d.store.native_read_stats()
         transport.unbound.clear()
         transport.calls.clear()
         for i in range(steps):
-            old = (i * 37 % pages) * rows + i % rows
+            q = (i * 37) % steps
+            if cold_kind == "parent":
+                q = q * extent_pages + i % extent_pages
+            old = q * rows + i % rows
             latest = length + i
             d.kv_layers[0][0].fill_(i)
             d._write_rows(d.requests[1], latest, [0], d.kv_layers, decode=True)
@@ -1803,6 +1846,9 @@ class TestHostOnload(unittest.TestCase):
                 json.dumps(
                     {
                         "mode": store.native_read_mode,
+                        "cold_kind": cold_kind,
+                        "logical_pages": pages,
+                        "history_objects": len(parents),
                         "admitted": before,
                         "decoded": after,
                         "released": released,
@@ -1812,7 +1858,9 @@ class TestHostOnload(unittest.TestCase):
             )
             if store.native_read_prebind == "all":
                 self.assertEqual(released["grant_sets"], 0)
-                self.assertEqual(store.profile_snapshot()["read_prebind_keys"], pages)
+                self.assertEqual(
+                    store.profile_snapshot()["read_prebind_keys"], len(parents)
+                )
                 if store.native_commit_bind and d.transfer.tail_pool is not None:
                     self.assertEqual(after["commit_bind_installed"], steps // rows)
                     for name in ("binds", "rpc_calls"):
@@ -1821,10 +1869,91 @@ class TestHostOnload(unittest.TestCase):
             self.assertEqual(len(transport.calls), steps)
             intervals = sum(len(batch) for _, _, batch in transport.calls)
             self.assertEqual(intervals, 2 * steps + 1)
-            self.assertEqual(len(transport.prepared), pages)
+            self.assertCountEqual(transport.prepared, parents)
             self.assertEqual(len(transport.committed), steps // rows)
             self.assertFalse(transport.unbound)
             self.assertFalse(transport.grants)
+
+    @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_SCOPED_READS="1")
+    def test_pd_extent_private_suffix_and_public_prefix(self):
+        for mode in ("client", "worker"):
+            self.setUp()
+            p, d = self.adopted_peers()
+            endpoint = GrantEndpoint()
+            for peer in (p, d):
+                peer.store = self.sdk.HiSparseStore(
+                    endpoint,
+                    4096,
+                    extent_pages=3,
+                    native_read_mode=mode,
+                    native_read_trusted=mode == "client",
+                    integrity_mode="standard",
+                    native_read_prebind="all" if peer is d else "lazy",
+                )
+                peer.transfer = PageTransfer(peer.store)
+            a, b = self.req(0), self.req(1)
+            for req in (a, b):
+                req.origin_input_ids = list(range(9))
+                req.kv.kv_allocated_len = 9
+            keys = p._prefix_keys(a, 9)
+            prefix = p._new_state("prefix")
+            p._write_rows(
+                prefix, 0, [0, 1], p.kv_layers, keys=keys[:1], logical_rows=[0, 1]
+            )
+            prefix.close()
+            self.assertEqual(d.prepare_pd_receive(b, 9, allow_prefix=True), 2)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            offer = p.handoff.senders[p.handoff.key(a)]
+            self.assertEqual(len(offer.state.holds), 1)
+            refs = [offer.state.pages[0, i][1] for i in range(5)]
+            self.assertIsInstance(refs[0], self.sdk.ObjectRef)
+            self.assertIsInstance(refs[4], self.sdk.ObjectRef)
+            parent = refs[1].parent
+            self.assertEqual([r.parent for r in refs[1:4]], [parent] * 3)
+            self.assertEqual([r.offset for r in refs[1:4]], [0, 6, 12])
+            self.assertTrue(all(ref is None for ref in p.store.resolve(keys[1:])))
+            d.index_layers[0].zero_()
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertTrue(torch.equal(d.index_layers[0][:4], p.index_layers[0][:4]))
+            self.assertEqual(endpoint.prepared, [refs[4].key, parent.key, refs[0].key])
+            endpoint.calls.clear()
+            endpoint.unbound.clear()
+            d._apply_plan([(1, 3, 10), (1, 6, 11)], 0)
+            self.assertTrue(torch.equal(d.kv_layers[0][10:12], p.kv_layers[0][[3, 6]]))
+            self.assertEqual(
+                sorted(span for _, _, ranges in endpoint.calls for span in ranges),
+                [(parent.key, 3, 3), (parent.key, 12, 3)],
+            )
+            self.assertFalse(endpoint.unbound)
+            d.release_request(b)
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertNotIn(parent.key, endpoint.objects)
+            self.assertIn(refs[0].key, endpoint.objects)
+            self.assertFalse(endpoint.grants)
+            self.assertFalse(any(endpoint.refcounts.values()))
+
+    def test_pd_extent_failed_indexer_aborts_publication(self):
+        p, _ = self.adopted_peers()
+        p.store = self.sdk.HiSparseStore(self.client, 4096, extent_pages=2)
+        p.transfer = PageTransfer(p.store)
+        req = self.req(0)
+        req.skip_radix_cache_insert = True
+        original = PageTransfer.write_extent
+        payloads = []
+
+        def fail_indexer(transfer, name, *args, **kwargs):
+            if "/index" in name:
+                raise OSError("indexer unavailable")
+            slices = original(transfer, name, *args, **kwargs)
+            payloads.append(slices[0].parent.key)
+            return slices
+
+        with patch.object(PageTransfer, "write_extent", fail_indexer):
+            self.assertIn("indexer unavailable", p.publish_pd_snapshot(req))
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(self.client.exist(payloads), [False])
+        self.assertFalse(p.handoff.senders)
+        self.assertEqual(p.store.request_status(p.handoff.ticket(req)), "missing")
 
     def test_pd_private_tail_ack_and_destination_writer(self):
         p, d = self.handoff_peers()

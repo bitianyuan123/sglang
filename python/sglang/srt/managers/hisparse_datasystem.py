@@ -126,6 +126,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
             and handoff_mode != "adopt"
         ):
             raise ValueError("native_read_prebind requires pd_handoff_mode=adopt")
+        if params.get("extent_pages", 1) != 1 and handoff_mode != "adopt":
+            raise ValueError("extent_pages requires pd_handoff_mode=adopt")
         if handoff_mode != "copy" and secret_env is None:
             raise ValueError("pd_handoff_mode requires pd_handoff_secret_env")
         if "pd_handoff_secret" in params:
