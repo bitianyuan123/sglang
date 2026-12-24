@@ -8,8 +8,10 @@ import unittest
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from threading import Barrier, Event
+from time import perf_counter_ns
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -1804,8 +1806,11 @@ class TestHostOnload(unittest.TestCase):
             req.skip_radix_cache_insert = True
         a.bootstrap_room = b.bootstrap_room = 1 + int(uuid4().hex[:8], 16)
         self.assertEqual(d.prepare_pd_receive(b, length, allow_prefix=True), 0)
+        started = perf_counter_ns()
         self.assertIsNone(p.publish_pd_snapshot(a))
+        published = perf_counter_ns()
         self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        accepted = perf_counter_ns()
         self.addCleanup(lambda: d.release_request(b) if 1 in d.requests else None)
         self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
         history = d.requests[1].pages
@@ -1849,6 +1854,11 @@ class TestHostOnload(unittest.TestCase):
                         "cold_kind": cold_kind,
                         "logical_pages": pages,
                         "history_objects": len(parents),
+                        "extent_pages": extent_pages,
+                        "request_index_format": p.store.request_index_format,
+                        "publish_pd_snapshot_ns": published - started,
+                        "accept_pd_snapshot_ns": accepted - published,
+                        "prefill_sdk": p.store.profile_snapshot(),
                         "admitted": before,
                         "decoded": after,
                         "released": released,
@@ -1876,7 +1886,7 @@ class TestHostOnload(unittest.TestCase):
 
     @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_SCOPED_READS="1")
     def test_pd_extent_private_suffix_and_public_prefix(self):
-        for mode in ("client", "worker"):
+        for mode, fmt in product(("client", "worker"), ("compact", "hsp3")):
             self.setUp()
             p, d = self.adopted_peers()
             endpoint = GrantEndpoint()
@@ -1885,6 +1895,7 @@ class TestHostOnload(unittest.TestCase):
                     endpoint,
                     4096,
                     extent_pages=3,
+                    request_index_format=fmt if peer is p else "compact",
                     native_read_mode=mode,
                     native_read_trusted=mode == "client",
                     integrity_mode="standard",
@@ -1911,10 +1922,16 @@ class TestHostOnload(unittest.TestCase):
             parent = refs[1].parent
             self.assertEqual([r.parent for r in refs[1:4]], [parent] * 3)
             self.assertEqual([r.offset for r in refs[1:4]], [0, 6, 12])
+            self.assertTrue(parent.digest and refs[0].digest and refs[4].digest)
+            for ref in refs[1:4]:
+                self.assertEqual(ref.digest is None, fmt == "compact")
+            magic = b"HSP4" if fmt == "compact" else b"HSP3"
+            self.assertTrue(any(v.startswith(magic) for v in endpoint.objects.values()))
             self.assertTrue(all(ref is None for ref in p.store.resolve(keys[1:])))
             d.index_layers[0].zero_()
             self.assertEqual(d.accept_pd_snapshot(b), (True, None))
             self.assertTrue(torch.equal(d.index_layers[0][:4], p.index_layers[0][:4]))
+            self.assertEqual([d.requests[1].pages[0, i][1] for i in range(5)], refs)
             self.assertEqual(endpoint.prepared, [refs[4].key, parent.key, refs[0].key])
             endpoint.calls.clear()
             endpoint.unbound.clear()
@@ -1931,6 +1948,25 @@ class TestHostOnload(unittest.TestCase):
             self.assertIn(refs[0].key, endpoint.objects)
             self.assertFalse(endpoint.grants)
             self.assertFalse(any(endpoint.refcounts.values()))
+
+    def test_pd_extent_failed_index_import_discards_staged_pages(self):
+        p, d = self.adopted_peers()
+        for peer in (p, d):
+            peer.store = self.sdk.HiSparseStore(self.client, 4096, extent_pages=2)
+            peer.transfer = PageTransfer(peer.store)
+        a, b = self.req(0), self.req(1)
+        a.skip_radix_cache_insert = b.skip_radix_cache_insert = True
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        parent = p.handoff.senders[p.handoff.key(a)].state.pages[0, 0][1].parent
+        with patch.object(PageTransfer, "gather_batch", side_effect=OSError("indexer")):
+            done, error = d.accept_pd_snapshot(b)
+        self.assertTrue(done)
+        self.assertIn("indexer", error)
+        self.assertNotIn(1, d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+        self.assertNotIn(parent.key, self.client.objects)
+        self.assertFalse(any(self.client.refcounts.values()))
 
     def test_pd_extent_failed_indexer_aborts_publication(self):
         p, _ = self.adopted_peers()

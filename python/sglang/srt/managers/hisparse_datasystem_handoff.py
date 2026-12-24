@@ -444,47 +444,46 @@ class DataSystemPDHandoff:
             return
         c = self.coord
         claim, state = receipt.claim, receipt.state
-        for start in range(first, len(logical), c.page_size):
-            for layer in c.kv_layers:
-                ref = claim.shards[f"{start // c.page_size}/kv{layer}"]
-                if ref.size != c.row_layout.page_bytes:
-                    raise ValueError("incompatible handoff KV page")
-
         if self.mode == "adopt":
             transfer = state.inherited = c.transfer.for_store(claim.adopt())
         else:
             transfer = c.transfer.for_store(claim.store)
         receipt.cache_transfer = transfer
+        starts = range(first, len(logical), c.page_size)
+        for start in starts:
+            page = start // c.page_size
+            for layer in c.kv_layers:
+                ref = claim.shards[f"{page}/kv{layer}"]
+                if ref.size != c.row_layout.page_bytes:
+                    raise ValueError("incompatible handoff KV page")
+                if state.inherited is not None:
+                    state.pages[layer, page] = transfer, ref
+
         transfer.gather_batch(
             self._index_reads(claim, logical, first),
             request_id=state.request_id,
         )
         transfer.discard_host_cache()
         receipt.cache_transfer = None
-        if (
-            state.inherited is not None
-            and getattr(c.store, "native_read_prebind", "lazy") != "lazy"
-        ):
-            state.inherited.store.prepare_native_reads(
-                f"{start // c.page_size}/kv{layer}"
-                for start in reversed(range(first, len(logical), c.page_size))
-                for layer in c.kv_layers
-            )
+        if state.inherited is not None:
+            if getattr(c.store, "native_read_prebind", "lazy") != "lazy":
+                transfer.store.prepare_native_reads(
+                    f"{start // c.page_size}/kv{layer}"
+                    for start in reversed(starts)
+                    for layer in c.kv_layers
+                )
+            return
 
-        for start in range(first, len(logical), c.page_size):
+        for start in starts:
             page = start // c.page_size
             for layer in c.kv_layers:
                 name = f"{page}/kv{layer}"
-                ref = claim.shards[name]
-                if state.inherited is not None:
-                    state.pages[layer, page] = state.inherited, ref
-                else:
-                    with claim.store.acquire_read(ref) as lease:
-                        payload = bytes(lease.view)
-                    state.pages[layer, page] = (
-                        state.transfer,
-                        state.owner.put(name, payload),
-                    )
+                with claim.store.acquire_read(claim.shards[name]) as lease:
+                    payload = bytes(lease.view)
+                state.pages[layer, page] = (
+                    state.transfer,
+                    state.owner.put(name, payload),
+                )
 
     def accept(self, req):
         key = self.key(req)
