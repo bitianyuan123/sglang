@@ -9,7 +9,6 @@ import os
 import struct
 from collections import defaultdict
 from contextlib import ExitStack
-from dataclasses import dataclass, field
 from functools import cached_property, wraps
 
 import torch
@@ -20,11 +19,7 @@ from hisparse_onload import (
     open_store,
     write_blocks,
 )
-from hisparse_onload.async_seal import DeferredSeals
-from hisparse_onload.batch_groups import gather_scoped
 from hisparse_onload.prefix_snapshot import PrefixLookup
-from hisparse_onload.private_tail import PrivateTail
-from hisparse_onload.write_pipeline import WritePipeline
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
     HiSparseCoordinator,
@@ -32,6 +27,11 @@ from sglang.srt.managers.hisparse_coordinator import (
     move,
 )
 from sglang.srt.managers.hisparse_datasystem_handoff import DataSystemPDHandoff
+from sglang.srt.managers.hisparse_page_source import (
+    DataSystemPageSource,
+    RequestPages,
+    export_miss_plan,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 
@@ -52,58 +52,6 @@ def requires_healthy_device(method):
             raise
 
     return checked
-
-
-@dataclass
-class _RequestPages:
-    owner: object
-    transfer: PageTransfer
-    request_id: str
-    pages: dict = field(default_factory=dict)
-    length: int = 0
-    pd_prefix_len: int = 0
-    holds: list = field(default_factory=list)
-    handoff_key: tuple | None = None
-    direct_ready: bool = False
-    retired: list = field(default_factory=list)
-    seals: DeferredSeals | None = None
-
-    def drain_retired(self):
-        while self.retired:
-            transfer, ref = self.retired[-1]
-            if getattr(transfer, "host_cache", None) is not None:
-                transfer.discard_ref(ref, self.owner.discard)
-            else:
-                self.owner.discard(ref)
-            self.retired.pop()
-
-    def close(self):
-        try:
-            if self.seals is not None:
-                self.seals.drain()
-        finally:
-            self.release_drained()
-
-    def release_drained(self):
-        self.seals = None
-        if getattr(self.transfer, "host_cache", None) is not None:
-            self.transfer.discard_host_cache()
-        limit = getattr(self.owner, "max_close_batch_size", None)
-        if type(limit) is int:
-            size = int(os.environ.get("HISPARSE_CLOSE_BATCH_SIZE", "256"))
-            if not 1 <= size <= limit:
-                raise ValueError("invalid DataSystem close batch size")
-            self.owner.close(batch_size=size)
-        else:
-            self.owner.close()
-        self.retired.clear()
-        self.release_holds()
-        self.pages.clear()
-
-    def release_holds(self):
-        while self.holds:
-            self.holds[-1].release()
-            self.holds.pop()
 
 
 class DataSystemCoordinator(HiSparseCoordinator):
@@ -132,6 +80,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             or local.get("service_discovery") is not None
             or params.get("owner", local) != local
             or params.get("rh2d_mode", "staged") != "staged"
+            or params.get("native_read_mode", "off") != "off"
             or any(
                 key in params
                 for key in (
@@ -528,109 +477,29 @@ class DataSystemCoordinator(HiSparseCoordinator):
         return restored
 
     @cached_property
+    def _page_source(self):
+        return DataSystemPageSource(self.transfer, self.row_layout, self.kv_layers)
+
+    @property
     def _write_pipeline(self):
-        return WritePipeline()
+        return self._page_source._write_pipeline
 
     def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=(), decode=False):
-        if start != state.length:
-            raise ValueError(f"DataSystem append at {start} after {state.length} rows")
-        length = len(rows)
-        if decode and self._write_pipeline.seals.depth:
-            self._write_pipeline.seals.poll()
-        state.drain_retired()
-        changes = {}
-        completed = []
+        publish = None
         if keys:
-            lookup = PrefixLookup(self.store, keys[start // self.page_size :])
-            published = lookup.manifests()
-        consumed = 0
-        while consumed < length:
-            page, offset = divmod(start + consumed, self.page_size)
-            count = min(length - consumed, self.page_size - offset)
-            shared = page < len(keys) and offset == 0 and count == self.page_size
-            transfer = self.transfer if shared else state.transfer
-            op_id = keys[page] if shared else f"page{page}_{offset}_{count}"
-            sources = rows[consumed : consumed + count]
-            if isinstance(sources, torch.Tensor):
-                sources = sources.tolist()
-            pairs = list(zip(sources, range(offset, offset + count)))
-            if shared:
-                parts = self._page_parts(
-                    tensors, pairs, logical_rows[consumed : consumed + count]
-                )
-                shards = self._publish_page(op_id, published[op_id], parts)
-                if shards is not None and state.owner is not None:
-                    try:
-                        hold = lookup.retain(op_id)
-                    except KeyError:
-                        shards = None
-                    else:
-                        state.holds.append(hold)
-                        shards = hold
-                if shards is None:
-                    if state.owner is None:
-                        return page * self.page_size
-                    keys = ()
-                    continue
-            else:
-                layers = (
-                    (
-                        f"kv{layer}",
-                        tensors[layer],
-                        state.pages.get((layer, page), (None, None))[1],
-                    )
-                    for layer in self.kv_layers
-                )
-                tail_valid = None
-                if decode and offset + count < self.page_size and getattr(transfer, "tail_pool", None):
-                    tail_valid = (1 << (offset + count)) - 1
-                shards = self._write_pipeline.write_layers(
-                    transfer,
-                    op_id,
-                    layers,
-                    self.row_layout,
-                    pairs,
-                    self.page_size * self.item_size_bytes,
-                    tail_valid=tail_valid,
-                    complete=(
-                        decode
-                        and offset + count == self.page_size
-                        and not state.direct_ready
-                        and not state.pd_prefix_len
-                        and state.handoff_key is None
-                    ),
-                )
-            for layer in self.kv_layers:
-                role = f"kv{layer}"
-                ref = shards[role]
-                changes[layer, page] = transfer, ref
-                if isinstance(ref, PrivateTail) and ref.complete:
-                    completed.append(((layer, page), ref, op_id + role))
-            consumed += count
-        for key, (_, ref) in changes.items():
-            previous = state.pages.get(key)
-            if previous and previous[1] != ref and not isinstance(previous[1], PrivateTail):
-                state.retired.append(previous)
-        state.pages.update(changes)
-        state.length += length
-        for key, tail, seal_id in completed:
-            state.seals = self._write_pipeline.seals
+            def publish(key, existing, pairs, offset, count):
+                parts = self._page_parts(tensors, pairs, logical_rows[offset : offset + count])
+                return self._publish_page(key, existing, parts)
 
-            def install(ref, key=key):
-                state.pages[key] = state.transfer, ref
-
-            state.seals.submit(tail, seal_id, install)
-        if state.retired:
-            try:
-                state.drain_retired()
-            except DrainError:
-                raise
-            except (OSError, RuntimeError, BufferError):
-                logger.warning("Retry HiSparse superseded page cleanup before the next append")
+        return self._page_source.append(
+            state, start, rows, tensors, keys=keys, publish=publish, decode=decode
+        )
 
     def _new_state(self, request_id):
-        owner = self.store.private_request()
-        return _RequestPages(owner, self.transfer.for_store(owner.store), request_id)
+        return self._page_source.new_request(request_id)
+
+    def _apply_plan(self, plan, layer):
+        self._page_source.gather(self.requests, plan, layer)
 
     def _admit(self, req, rows, tensors, logical_rows):
         slot = req.kv.req_pool_idx
@@ -706,7 +575,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             logical
         )
         return self._write_rows(
-            _RequestPages(None, self.transfer, req.rid),
+            RequestPages(None, self.transfer, req.rid),
             0,
             physical.cpu(),
             self.kv_layers,
@@ -813,26 +682,6 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 self.mapped_reader.append(slot, self.requests[slot], src, self.kv_layers)
             self.req_to_host_pool[slot, pos] = pos
 
-    def _apply_plan(self, plan, layer):
-        pipeline = vars(self).get("_write_pipeline")
-        if pipeline is not None and pipeline.seals.depth:
-            pipeline.seals.poll()
-        groups = defaultdict(list)
-        for slot, source, target in plan:
-            state = self.requests[slot]
-            if not 0 <= source < state.length:
-                raise ValueError("HiSparse miss points outside committed request rows")
-            page, offset = divmod(source, self.page_size)
-            groups[slot, page].append((offset, target))
-        reads = []
-        for (slot, page), pairs in groups.items():
-            state = self.requests[slot]
-            transfer, ref = state.pages[layer, page]
-            item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
-            reader = ref if isinstance(ref, PrivateTail) else transfer
-            reads.append((reader, state.request_id, item))
-        gather_scoped(reads)
-
     @requires_healthy_device
     def _run_swap_in_kernel(
         self,
@@ -872,18 +721,14 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     self.indexer_queue = IndexerQueue(
                         self.device, self.req_to_host_pool.shape[0], self.top_k
                     )
-                plan = self.indexer_queue.export(
-                    self._miss_src[:n],
-                    self._miss_dst[:n],
-                    self._miss_count[:n],
-                    slots=req_pool_indices,
-                )
-            else:
-                mask = self._plan_columns < self._miss_count[:n, None]
-                positions = req_pool_indices[:, None].expand(-1, self.top_k)
-                plan = torch.stack(
-                    (positions, self._miss_src[:n], self._miss_dst[:n]), dim=-1
-                )[mask].tolist()
+            plan = export_miss_plan(
+                self._miss_src[:n],
+                self._miss_dst[:n],
+                self._miss_count[:n],
+                req_pool_indices,
+                self._plan_columns,
+                self.indexer_queue if self._use_indexer_queue else None,
+            )
         except DrainError:
             raise
         except Exception as exc:
@@ -943,11 +788,15 @@ class DataSystemCoordinator(HiSparseCoordinator):
     @requires_healthy_device
     def destroy(self):
         try:
-            pipeline = vars(self).get("_write_pipeline")
-            if pipeline is not None:
-                pipeline.close()
-        finally:
+            source = vars(self).get("_page_source")
+            if source is not None:
+                source.close()
+        except DrainError:
+            raise
+        except BaseException:
             self._destroy_drained()
+            raise
+        self._destroy_drained()
 
     def _destroy_drained(self):
         if self.handoff:
@@ -973,4 +822,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()
+        release = getattr(self.store, "release_native_reads", None)
+        if release is not None:
+            release()
         super().destroy()

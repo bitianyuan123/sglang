@@ -586,6 +586,19 @@ class HiSparseSpecSwapManager:
         ]
 
 
+def coordinator_factory(sparse_extra_config, *, graph):
+    settings = sparse_extra_config.get("datasystem")
+    if settings is None:
+        return HiSparseCoordinator
+    from functools import partial
+
+    from sglang.srt.managers.hisparse_datasystem import DataSystemCoordinator
+
+    if graph:
+        DataSystemCoordinator.mapped_budget(settings, graph=True)
+    return partial(DataSystemCoordinator, datasystem=settings)
+
+
 class HiSparseCoordinator:
     plan_only = False
     ingress_token_limit = None

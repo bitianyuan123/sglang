@@ -1197,7 +1197,7 @@ class ModelRunner:
         if not self.enable_hisparse:
             return
         from sglang.srt.managers.hisparse_coordinator import (
-            HiSparseCoordinator,
+            coordinator_factory,
             resolve_shared_index_layers,
         )
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
@@ -1206,16 +1206,9 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
-        coordinator = HiSparseCoordinator
-        datasystem = hisparse_cfg.sparse_extra_config.get("datasystem")
-        if datasystem is not None:
-            from sglang.srt.managers.hisparse_datasystem import DataSystemCoordinator
-
-            if not get_exec().graph.disable_cuda_graph:
-                DataSystemCoordinator.mapped_budget(datasystem, graph=True)
-            coordinator = functools.partial(
-                DataSystemCoordinator, datasystem=datasystem
-            )
+        coordinator = coordinator_factory(
+            hisparse_cfg.sparse_extra_config, graph=not get_exec().graph.disable_cuda_graph
+        )
         self.hisparse_coordinator = coordinator(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,

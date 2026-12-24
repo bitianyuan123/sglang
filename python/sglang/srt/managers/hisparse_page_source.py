@@ -1,0 +1,229 @@
+"""HiSparse DSA page I/O. Logical request slots belong to the coordinator."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections import defaultdict
+from dataclasses import dataclass, field
+from functools import cached_property
+
+import torch
+from hisparse_onload import DrainError, PageTransfer
+from hisparse_onload.async_seal import DeferredSeals
+from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.prefix_snapshot import PrefixLookup
+from hisparse_onload.private_tail import PrivateTail
+from hisparse_onload.write_pipeline import WritePipeline
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RequestPages:
+    owner: object
+    transfer: PageTransfer
+    request_id: str
+    pages: dict = field(default_factory=dict)
+    length: int = 0
+    pd_prefix_len: int = 0
+    holds: list = field(default_factory=list)
+    handoff_key: tuple | None = None
+    direct_ready: bool = False
+    retired: list = field(default_factory=list)
+    seals: DeferredSeals | None = None
+
+    def drain_retired(self):
+        while self.retired:
+            transfer, ref = self.retired[-1]
+            if getattr(transfer, "host_cache", None) is not None:
+                transfer.discard_ref(ref, self.owner.discard)
+            else:
+                self.owner.discard(ref)
+            self.retired.pop()
+
+    def close(self):
+        try:
+            if self.seals is not None:
+                self.seals.drain()
+        finally:
+            self.release_drained()
+
+    def release_drained(self):
+        self.seals = None
+        if getattr(self.transfer, "host_cache", None) is not None:
+            self.transfer.discard_host_cache()
+        limit = getattr(self.owner, "max_close_batch_size", None)
+        if type(limit) is int:
+            size = int(os.environ.get("HISPARSE_CLOSE_BATCH_SIZE", "256"))
+            if not 1 <= size <= limit:
+                raise ValueError("invalid DataSystem close batch size")
+            self.owner.close(batch_size=size)
+        else:
+            self.owner.close()
+        self.retired.clear()
+        self.release_holds()
+        self.pages.clear()
+
+    def release_holds(self):
+        while self.holds:
+            self.holds[-1].release()
+            self.holds.pop()
+
+
+def export_miss_plan(sources, targets, counts, slots, columns, queue=None):
+    if queue is not None:
+        return queue.export(sources, targets, counts, slots=slots)
+    valid = columns < counts[:, None]
+    positions = slots[:, None].expand_as(sources)
+    return torch.stack((positions, sources, targets), dim=-1)[valid].tolist()
+
+
+class DataSystemPageSource:
+    def __init__(self, transfer, row_layout, kv_layers):
+        self.transfer = transfer
+        self.store = transfer.store
+        self.kv_layers = kv_layers
+        self.row_layout = row_layout
+        self.page_size = row_layout.page_rows
+        self.item_size_bytes = row_layout.page_bytes // self.page_size
+
+    def close(self):
+        pipeline = vars(self).get("_write_pipeline")
+        if pipeline is not None:
+            pipeline.close()
+
+    @cached_property
+    def _write_pipeline(self):
+        return WritePipeline()
+
+    def append(self, state, start, rows, tensors, *, keys=(), publish=None, decode=False):
+        if start != state.length:
+            raise ValueError(f"DataSystem append at {start} after {state.length} rows")
+        length = len(rows)
+        if decode and self._write_pipeline.seals.depth:
+            self._write_pipeline.seals.poll()
+        state.drain_retired()
+        changes = {}
+        completed = []
+        if keys:
+            lookup = PrefixLookup(self.store, keys[start // self.page_size :])
+            published = lookup.manifests()
+        consumed = 0
+        while consumed < length:
+            page, offset = divmod(start + consumed, self.page_size)
+            count = min(length - consumed, self.page_size - offset)
+            shared = page < len(keys) and offset == 0 and count == self.page_size
+            transfer = self.transfer if shared else state.transfer
+            op_id = keys[page] if shared else f"page{page}_{offset}_{count}"
+            sources = rows[consumed : consumed + count]
+            if isinstance(sources, torch.Tensor):
+                sources = sources.tolist()
+            pairs = list(zip(sources, range(offset, offset + count)))
+            if shared:
+                shards = publish(op_id, published[op_id], pairs, consumed, count)
+                if shards is not None and state.owner is not None:
+                    try:
+                        hold = lookup.retain(op_id)
+                    except KeyError:
+                        shards = None
+                    else:
+                        state.holds.append(hold)
+                        shards = hold
+                if shards is None:
+                    if state.owner is None:
+                        return page * self.page_size
+                    keys = ()
+                    continue
+            else:
+                layers = (
+                    (
+                        f"kv{layer}",
+                        tensors[layer],
+                        state.pages.get((layer, page), (None, None))[1],
+                    )
+                    for layer in self.kv_layers
+                )
+                tail_valid = None
+                if decode and offset + count < self.page_size and getattr(transfer, "tail_pool", None):
+                    tail_valid = (1 << (offset + count)) - 1
+                shards = self._write_pipeline.write_layers(
+                    transfer,
+                    op_id,
+                    layers,
+                    self.row_layout,
+                    pairs,
+                    self.page_size * self.item_size_bytes,
+                    tail_valid=tail_valid,
+                    complete=(
+                        decode
+                        and offset + count == self.page_size
+                        and not state.direct_ready
+                        and not state.pd_prefix_len
+                        and state.handoff_key is None
+                    ),
+                )
+            for layer in self.kv_layers:
+                role = f"kv{layer}"
+                ref = shards[role]
+                changes[layer, page] = transfer, ref
+                if isinstance(ref, PrivateTail) and ref.complete:
+                    completed.append(((layer, page), ref, op_id + role))
+            consumed += count
+        for key, (_, ref) in changes.items():
+            previous = state.pages.get(key)
+            if previous and previous[1] != ref and not isinstance(previous[1], PrivateTail):
+                state.retired.append(previous)
+        state.pages.update(changes)
+        state.length += length
+        for key, tail, seal_id in completed:
+            state.seals = self._write_pipeline.seals
+
+            def install(ref, key=key):
+                state.pages[key] = state.transfer, ref
+
+            state.seals.submit(tail, seal_id, install)
+        if state.retired:
+            try:
+                state.drain_retired()
+            except DrainError:
+                raise
+            except (OSError, RuntimeError, BufferError):
+                logger.warning("Retry HiSparse superseded page cleanup before the next append")
+
+    def new_request(self, request_id):
+        owner = self.store.private_request()
+        try:
+            return RequestPages(owner, self.transfer.for_store(owner.store), request_id)
+        except BaseException:
+            owner.close()
+            raise
+
+    def gather(self, requests, plan, layer):
+        pipeline = vars(self).get("_write_pipeline")
+        if pipeline is not None and pipeline.seals.depth:
+            pipeline.seals.poll()
+        groups = defaultdict(list)
+        targets = {}
+        capacity = self.kv_layers[layer].shape[0]
+        for slot, source, target in plan:
+            state = requests[slot]
+            if not 0 <= source < state.length:
+                raise ValueError("HiSparse miss points outside committed request rows")
+            if not 0 <= target < capacity:
+                raise ValueError("HiSparse hot slot is out of bounds")
+            if target in targets:
+                if targets[target] != (slot, source):
+                    raise ValueError("Conflicting HiSparse rows target the same hot slot")
+                continue
+            targets[target] = (slot, source)
+            page, offset = divmod(source, self.page_size)
+            groups[slot, page].append((offset, target))
+        reads = []
+        for (slot, page), pairs in groups.items():
+            state = requests[slot]
+            transfer, ref = state.pages[layer, page]
+            item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
+            reader = ref if isinstance(ref, PrivateTail) else transfer
+            reads.append((reader, state.request_id, item))
+        gather_scoped(reads)

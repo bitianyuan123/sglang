@@ -64,6 +64,9 @@ def cpu_modules():
             "cpu_datasystem_pd", SRT / "managers/hisparse_datasystem_handoff.py"
         )
     names = {
+        "sglang.srt.managers.hisparse_page_source": load(
+            "cpu_datasystem_source", SRT / "managers/hisparse_page_source.py"
+        ),
         "sglang.srt.managers.hisparse_datasystem_handoff": handoff,
         "yr.datasystem.hisparse": sdk,
         "sglang.srt.managers.hisparse_coordinator": SimpleNamespace(
@@ -191,6 +194,8 @@ class TestHostOnload(unittest.TestCase):
             dict(read_transport={}),
             dict(pd_handoff_secret_env="TEST"),
             dict(rh2d_mode="required"),
+            dict(native_read_mode="client"),
+            dict(native_read_mode="worker"),
             dict(mapped_history_bytes=True),
             dict(mapped_history_bytes=0),
         ):
@@ -1211,6 +1216,17 @@ class TestHostOnload(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
             c.swap_in_selected_pages(*inputs, 1)
 
+    def test_invalid_destination_does_not_modify_an_earlier_hot_slot(self):
+        c = self.c
+        req = self.req(0)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        before = c.kv_layers[0].clone()
+        for bad in (-1, len(before), 9):
+            with self.assertRaisesRegex(ValueError, "hot slot"):
+                c._apply_plan([(0, 0, 9), (0, 1, bad)], 0)
+            self.assertTrue(torch.equal(c.kv_layers[0], before))
+
     def test_undrained_gather_blocks_release_and_slot_reuse(self):
         c = self.c
         req = self.req(0)
@@ -1223,7 +1239,23 @@ class TestHostOnload(unittest.TestCase):
             c.release_request(req)
         with self.assertRaisesRegex(RuntimeError, "restart this worker"):
             c.admit_request_into_staging(self.req(0))
+        with self.assertRaisesRegex(RuntimeError, "restart this worker"):
+            c.destroy()
         self.assertIn(0, c.requests)
+
+    def test_undrained_close_preserves_shared_session(self):
+        c = self.c
+        state = c.requests[0] = c._new_state("pending")
+        self.addCleanup(state.close)
+        with patch.object(c._page_source, "close", side_effect=DrainError("pending")), patch.object(
+            c.store, "release_native_reads", create=True
+        ) as release:
+            with self.assertRaises(DrainError):
+                c.destroy()
+            with self.assertRaisesRegex(RuntimeError, "restart this worker"):
+                c.destroy()
+            release.assert_not_called()
+        self.assertIs(c.requests[0], state)
 
     def test_undrained_import_quarantines_worker(self):
         c = self.c
