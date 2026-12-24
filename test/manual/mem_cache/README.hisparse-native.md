@@ -195,6 +195,19 @@ own object identities and may outlive P and D.
 | `_install_pages` | Validate the claimed role set and sizes, restore indexers and prepare the distinct inherited KV parents. | D installs its local page table after ACK. It uses its own token and device slots. |
 | `_apply_plan` | Resolve each missing row in the local table. The SDK adds the slice offset to the row interval in the parent. | Precise READ from the parent. Client mode can submit directly with a valid grant. Worker mode keeps the A Worker call. |
 
+The compact writer emits HSP4 for a request containing private slices.
+Only the immutable parent retains a content digest. The SDK maps each
+role to a bounded range and checks the parent and stride. D installs
+references in a pending state, restores the indexer and publishes this
+state only after ACK. The public prefix still requires content validation.
+Use `request_index_format="hsp3"` on a new P when D still needs page
+digests. Upgrade readers first and drain HSP4 tickets before rollback.
+
+In the live test, compare `prefill_sdk`, `publish_pd_snapshot_ns` and
+`accept_pd_snapshot_ns` with the same logical pages, physical parents and
+READ policy. Confirm the encoding with the SDK counters. Only a run
+containing a multi-page private extent exercises the slice format.
+
 An extent contains at most `min(extent_pages, floor(window_bytes / page_bytes), floor(64 MiB / page_bytes))`
 pages of the same layout. A one-page remainder uses ordinary page commits.
 The first D append to a partial page forks the existing tail. The request's
