@@ -18,7 +18,12 @@ from uuid import uuid4
 
 import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
-from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
+from hisparse_onload.testing import (
+    Buffer,
+    ConfirmedKVFixture,
+    NativeKVFixture,
+    load_test_sdk,
+)
 
 SGLANG = Path(__file__).resolve().parents[3]
 SRT = SGLANG / "python/sglang/srt"
@@ -1719,7 +1724,19 @@ class TestHostOnload(unittest.TestCase):
         os.getenv("HISPARSE_DS_CONFIG"), "select extent_pages in the live configuration"
     )
     def test_pd_extent_cold_and_seal(self):
-        self._cold_and_seal(16)
+        for confirm, identity in ((False, False), (True, False), (True, True)):
+            with (
+                self.subTest(confirm=confirm, identity=identity),
+                patch.dict(
+                    os.environ,
+                    HISPARSE_CONFIRM_CREATED=str(int(confirm)),
+                    HISPARSE_SEAL_BORROW=str(int(confirm)),
+                    HISPARSE_PRIVATE_DATA_RECEIPT="0",
+                    HISPARSE_DECODE_IDENTITY=str(int(identity)),
+                ),
+            ):
+                self.setUp()
+                self._cold_and_seal(16, confirm=confirm)
 
     @unittest.skipIf(
         os.getenv("HISPARSE_DS_CONFIG"), "use HISPARSE_PD_COLD_KIND=parent"
@@ -1727,11 +1744,18 @@ class TestHostOnload(unittest.TestCase):
     def test_pd_extent_first_read_each_parent(self):
         self._cold_and_seal(3, "parent")
 
-    def _cold_and_seal(self, extent_pages, cold_kind="page"):
+    def _cold_and_seal(self, extent_pages, cold_kind="page", *, confirm=None):
         p, d = self.adopted_peers()
         config = os.getenv("HISPARSE_DS_CONFIG")
         namespace = f"sg-pd-{uuid4().hex}"
-        transport = GrantEndpoint()
+        if confirm is not None:
+
+            class ConfirmedEndpoint(GrantEndpoint, ConfirmedKVFixture):
+                pass
+
+            transport = ConfirmedEndpoint()
+        else:
+            transport = GrantEndpoint()
         if not config:
             env = patch.dict(
                 os.environ,
@@ -1779,7 +1803,7 @@ class TestHostOnload(unittest.TestCase):
                     integrity_mode="standard",
                     profile=True,
                 )
-            peer.transfer = PageTransfer(peer.store)
+            peer.transfer = PageTransfer(peer.store, profile=True)
             peer.page_size = rows
             peer.item_size_bytes = 584
             peer.row_layout = RowLayout.linear(rows, 584)
@@ -1796,6 +1820,8 @@ class TestHostOnload(unittest.TestCase):
                     (pages, rows * 132), 17 if peer is p else 0, dtype=torch.uint8
                 )
             }
+            if peer is p:
+                peer.index_layers[0][:, 0] = torch.arange(pages).remainder(251)
             self.addCleanup(peer.store.release_native_reads)
             self.addCleanup(peer._page_source.close)
 
@@ -1859,6 +1885,8 @@ class TestHostOnload(unittest.TestCase):
                         "publish_pd_snapshot_ns": published - started,
                         "accept_pd_snapshot_ns": accepted - published,
                         "prefill_sdk": p.store.profile_snapshot(),
+                        "prefill_transfer": p.transfer.stats(),
+                        "decode_transfer": d.transfer.stats(),
                         "admitted": before,
                         "decoded": after,
                         "released": released,
@@ -1883,6 +1911,26 @@ class TestHostOnload(unittest.TestCase):
             self.assertEqual(len(transport.committed), steps // rows)
             self.assertFalse(transport.unbound)
             self.assertFalse(transport.grants)
+            if confirm is not None:
+                prefill = p.store.profile_snapshot()
+                expected = length * (584 + 132)
+                if confirm:
+                    identity = os.getenv("HISPARSE_DECODE_IDENTITY") == "1"
+                    self.assertEqual(prefill["write_data_created_bytes"], expected)
+                    self.assertEqual(prefill.get("write_confirm_bytes", 0), 0)
+                    self.assertFalse(prefill.get("write_decode_identity_keys", 0))
+                    decode = d.store.profile_snapshot()
+                    self.assertEqual(decode["write_data_created_bytes"], steps * 584)
+                    self.assertEqual(
+                        decode.get("write_decode_identity_keys", 0),
+                        steps // rows if identity else 0,
+                    )
+                    self.assertEqual(
+                        d.transfer.stats()["seal_borrowed_bytes"], steps * 584
+                    )
+                else:
+                    self.assertEqual(prefill["write_confirm_bytes"], expected)
+                    self.assertEqual(d.transfer.stats()["seal_copy_bytes"], steps * 584)
 
     @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_SCOPED_READS="1")
     def test_pd_extent_private_suffix_and_public_prefix(self):

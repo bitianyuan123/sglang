@@ -322,7 +322,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             return False
         for role, tensor, layout, rows, size in parts:
             ref = shards[role]
-            if ref.size != size:
+            if ref.size != size or not ref.digest:
                 return False
             payload = bytearray(size)
             write_blocks(

@@ -224,3 +224,28 @@ At 128 the parent sweep uses 584 MiB of main KV plus indexer data and
 working storage. Compare `logical_pages`, `history_objects`, grants,
 readbacks at both seal boundaries and cleanup. Use the page sweep for
 equal-size comparisons. The parent sweep deliberately grows the input.
+
+## Confirmed private writes
+
+The adapter writes prefill KV and indexer extents into the SDK write
+window and waits for `write_blocks` before committing. With a capable
+standard volatile writer, `HISPARSE_CONFIRM_CREATED=1` suppresses payload
+readback for confirmed new objects. Duplicate and unknown creation
+results retain confirmation. Existing public manifests still require
+content digests. The coordinator keeps the previous page table until
+all layers of a write have completed.
+
+Compare the same 128-step workload with `HISPARSE_CONFIRM_CREATED`,
+`HISPARSE_SEAL_BORROW` and `HISPARSE_DECODE_IDENTITY` set to zero, then
+enable each switch in order. The last mode requires an upgraded native
+READ stack, private asynchronous tails and
+`HISPARSE_PRIVATE_DATA_RECEIPT=0`. A digest-free terminal page stays
+private to D and cannot enter a published snapshot. Drain requests
+before reverting the SDK or Worker.
+
+Check `prefill_sdk.write_data_created_bytes` against
+`prefill_sdk.write_confirm_bytes`. The two completed tails contain
+74,752 bytes. With borrowing and identity enabled,
+`decode_transfer.seal_borrowed_bytes` should equal this value and
+`sdk.write_decode_identity_keys` should be two. Verify immediate reads at
+steps 64 and 128, all indexer page positions and final grant release.
