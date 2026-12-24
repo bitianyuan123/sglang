@@ -20,11 +20,11 @@ from hisparse_onload import (
     write_blocks,
 )
 from hisparse_onload.prefix_snapshot import PrefixLookup
+
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
     HiSparseCoordinator,
     device_module,
-    move,
 )
 from sglang.srt.managers.hisparse_datasystem_handoff import DataSystemPDHandoff
 from sglang.srt.managers.hisparse_page_source import (
@@ -32,6 +32,7 @@ from sglang.srt.managers.hisparse_page_source import (
     RequestPages,
     export_miss_plan,
 )
+from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 
@@ -120,6 +121,11 @@ class DataSystemCoordinator(HiSparseCoordinator):
         secret_env = params.pop("pd_handoff_secret_env", None)
         timeout = params.pop("pd_handoff_timeout", 120)
         handoff_mode = params.pop("pd_handoff_mode", "copy")
+        if (
+            params.get("native_read_prebind", "lazy") != "lazy"
+            and handoff_mode != "adopt"
+        ):
+            raise ValueError("native_read_prebind requires pd_handoff_mode=adopt")
         if handoff_mode != "copy" and secret_env is None:
             raise ValueError("pd_handoff_mode requires pd_handoff_secret_env")
         if "pd_handoff_secret" in params:

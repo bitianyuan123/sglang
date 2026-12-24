@@ -438,6 +438,15 @@ class DataSystemPDHandoff:
         )
         transfer.discard_host_cache()
         receipt.cache_transfer = None
+        if (
+            state.inherited is not None
+            and getattr(c.store, "native_read_prebind", "lazy") != "lazy"
+        ):
+            state.inherited.store.prepare_native_reads(
+                f"{start // c.page_size}/kv{layer}"
+                for start in reversed(range(first, len(logical), c.page_size))
+                for layer in c.kv_layers
+            )
 
         for start in range(first, len(logical), c.page_size):
             page = start // c.page_size

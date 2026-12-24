@@ -251,4 +251,4 @@ class DataSystemPageSource:
             item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
             reader = ref if isinstance(ref, PrivateTail) else transfer
             reads.append((reader, state.request_id, item))
-        gather_scoped(reads)
+        gather_scoped(reads, disjoint=True)

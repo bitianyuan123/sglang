@@ -102,6 +102,38 @@ visible before confirmation. A displaced slot rejects completion and the
 detached receipt remains queued for cleanup. An ambiguous DMA completion
 quarantines the worker. A timeout cannot revoke a claim in use.
 
+### Physical grants and tail ownership
+
+In `pd_handoff_mode="adopt"`, P writes a compact ordered request index
+(`request_index_format="compact"`, or `"json"` for comparison). It carries
+logical roles and immutable references. D establishes its own physical read
+permissions under its own native session. Keep `native_commit_bind=false`
+on P and set these keys in D's store configuration.
+
+| Option | D behavior |
+|---|---|
+| `native_read_prebind="lazy"` | Default. Grant on first use. |
+| `native_read_prebind="prefetch"` | Prepare recent pages up to a positive `native_read_prebind_bytes` budget. The SDK charges the full size of each unique object without copying its payload to D. |
+| `native_read_prebind="all"` | Prepare every inherited main KV page. A positive byte limit must fit the set. Failure aborts the claim before publishing the slot. |
+| `native_commit_bind=true` | Trusted client mode only. Return a grant with each private commit when supported. A declined grant still requires first-read binding. |
+
+`_install_pages` validates the logical D token indices, source roles and
+sizes, restores the indexer, then asks the adoption to
+`prepare_native_reads` for `{page}/kv{layer}` newest page first, across
+layers. Indexer objects are excluded. `_confirm` installs the local
+`requests[slot]` only after ACK. An uncertain ACK retains the receipt and
+its grants, including during cancellation. `RequestPages.close` drains seals
+and releases the adoption and D's private grants before worker shutdown.
+
+For a miss, `DataSystemPageSource.gather` computes `divmod(source, page_size)`
+and selects `pages[layer, page]`. A bound client READ issues directly to B,
+while a Worker READ retains a local RPC. With `HISPARSE_PRIVATE_TAIL_BYTES`
+and `HISPARSE_ASYNC_SEAL_DEPTH` configured, D can serve appended rows locally
+until a sealed page becomes visible. The gather validates unique destination
+slots before permitting the shared adapter to group remote reads separated
+by a private tail. Compare `HISPARSE_MERGE_TAILS=0` and `1` with
+`HISPARSE_SCOPED_READS=1`.
+
 ### Verification
 
 Run the coordinator tests against a DataSystem checkout without installing
@@ -130,3 +162,16 @@ PYTHONPATH="$PWD/python:$ONLOAD${PYTHONPATH:+:$PYTHONPATH}" \
 HISPARSE_DS_CONFIG="$FIELD_CONFIG" \
   python test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k test_pd_adopt_live_workers
 ```
+
+The cold-page test also runs with the in-memory endpoint if the config
+is absent. On the field cluster use B089 only. Compare lazy, budgeted and
+full binding with identical endpoints. Set `HISPARSE_READ_POLICY=exact`,
+`HISPARSE_PRIVATE_TAIL_BYTES=1048576` and `HISPARSE_ASYNC_SEAL_DEPTH=2`.
+It imports 128 private KV pages of 64 rows × 584 bytes. Each step `i` reads a
+distinct historical page `(37*i) % 128`, a newly appended row and, after
+step zero, the first row again. Steps 64 and 128 drain the seal before
+reading the new row. Compare `admitted`, `decoded` and `released` counters.
+Full prebind plus trusted commit binding must install both grants with
+zero additional native READ or BIND RPCs during decode. Publication and
+release RPCs remain. This isolated test requires zero grant sets at release.
+It deliberately drains and verifies tensors, so measure latency separately.

@@ -75,6 +75,8 @@ def cpu_modules():
             HiSparseCoordinator=CPUKernel,
             HiSparseAct=lambda *args: args,
             device_module=SimpleNamespace(Event=Mock),
+        ),
+        "sglang.srt.managers.scheduler_components.request_list": SimpleNamespace(
             move=lambda acts, dest: dest.extend(acts),
         ),
         "sglang.srt.mem_cache.hisparse_memory_pool": SimpleNamespace(
@@ -94,6 +96,62 @@ def cpu_modules():
             "cpu_datasystem_storage", SRT / "mem_cache/storage/datasystem.py"
         )
     return sdk, coordinator, cache, storage
+
+
+class GrantEndpoint(NativeKVFixture):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.grants = {}
+        self.prepared = []
+        self.committed = []
+        self.unbound = set()
+
+    def prepare_native_reads(self, mode, grant_set, keys, *, trusted=False):
+        assert trusted == (mode == "client")
+        assert all(k in self.objects for k in keys)
+        self.grants.setdefault(grant_set, set()).update(keys)
+        self.prepared.extend(keys)
+
+    def release_native_grants(self, grant_set, keys=None):
+        if keys and grant_set in self.grants:
+            self.grants[grant_set].difference_update(keys)
+            if self.grants[grant_set]:
+                return
+        self.grants.pop(grant_set, None)
+
+    def set_immutable_and_bind(
+        self, key, value, *, grant_set, trusted, durable=False, dependencies=()
+    ):
+        assert trusted
+        self.set_immutable(key, value, durable=durable, dependencies=dependencies)
+        self.grants.setdefault(grant_set, set()).add(key)
+        self.committed.append(key)
+        return True
+
+    def supports_native_reads(self):
+        return True
+
+    def native_read_intervals(self, mode, intervals, *, trusted):
+        class Batch(list):
+            native_calls = 1
+
+            def compact_view(self, start, count):
+                return b"".join(part.data for part in self[start : start + count])
+
+        self.calls.append((mode, trusted, list(intervals)))
+        self.unbound.update(
+            key
+            for key, _, _ in intervals
+            if not any(key in grant for grant in self.grants.values())
+        )
+        return Batch(Buffer(self.objects[k][o : o + n]) for k, o, n in intervals)
+
+    def release_native_reads(self):
+        pass
+
+    def native_read_stats(self):
+        return {}
 
 
 class TestHostOnload(unittest.TestCase):
@@ -484,6 +542,8 @@ class TestHostOnload(unittest.TestCase):
                 c, "get_parallel", return_value=SimpleNamespace(tp_size=1, pp_size=1)
             ),
         ):
+            with self.assertRaisesRegex(ValueError, "pd_handoff_mode=adopt"):
+                c.DataSystemCoordinator(datasystem={"native_read_prebind": "all"}, **args)
             for options in ({}, {"compatibility_id": "v1"}):
                 with self.assertRaisesRegex(RuntimeError, "connect"):
                     c.DataSystemCoordinator(datasystem=options, **args)
@@ -1505,35 +1565,10 @@ class TestHostOnload(unittest.TestCase):
 
     @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_SCOPED_READS="1")
     def test_pd_adopt_native_sparse_ranges(self):
-        class Endpoint(NativeKVFixture):
-            def __init__(self):
-                super().__init__()
-                self.calls = []
-
-            def supports_native_reads(self):
-                return True
-
-            def native_read_intervals(self, mode, intervals, *, trusted):
-                class Batch(list):
-                    native_calls = 1
-
-                    def compact_view(self, start, count):
-                        return b"".join(
-                            part.data for part in self[start : start + count]
-                        )
-
-                self.calls.append((mode, trusted, list(intervals)))
-                return Batch(
-                    Buffer(self.objects[k][o : o + n]) for k, o, n in intervals
-                )
-
-            def release_native_reads(self):
-                pass
-
         for mode in ("worker", "client"):
             self.setUp()
             p, d = self.adopted_peers()
-            local, owner = Endpoint(), Endpoint()
+            local, owner = GrantEndpoint(), GrantEndpoint()
             local.objects = owner.objects
             for peer in (p, d):
                 peer.store = self.sdk.HiSparseStore(
@@ -1541,6 +1576,7 @@ class TestHostOnload(unittest.TestCase):
                     4096,
                     owner_client=owner,
                     native_read_mode=mode,
+                    native_read_prebind="all" if peer is d else "lazy",
                     native_read_trusted=mode == "client",
                     integrity_mode="standard",
                 )
@@ -1564,6 +1600,11 @@ class TestHostOnload(unittest.TestCase):
                 sum(n for _, _, ranges in endpoint.calls for _, _, n in ranges), 18
             )
             endpoint.calls.clear()
+            self.assertEqual(
+                endpoint.prepared,
+                [d.requests[1].pages[0, i][1].key for i in reversed(range(5))],
+            )
+            endpoint.unbound.clear()
             plan = [(1, i, 10 + i // 2) for i in (0, 2, 4, 8)]
             with (
                 patch.object(owner, "get", side_effect=AssertionError),
@@ -1572,6 +1613,7 @@ class TestHostOnload(unittest.TestCase):
                 for _ in range(128):
                     d._apply_plan(plan, 0)
             self.assertEqual(len(endpoint.calls), 128)
+            self.assertFalse(endpoint.unbound)
             for sent, trusted, ranges in endpoint.calls:
                 self.assertEqual((sent, trusted), (mode, mode == "client"))
                 self.assertEqual([n for _, _, n in ranges], [3, 3, 3, 3])
@@ -1586,6 +1628,7 @@ class TestHostOnload(unittest.TestCase):
             self.assertEqual(sum(n for _, _, n in endpoint.calls[0][2]), 12)
             self.assertTrue(torch.equal(d.kv_layers[0][14], p.kv_layers[0][8]))
             d.release_request(b)
+            self.assertFalse(endpoint.grants)
 
     @unittest.skipUnless(
         os.getenv("HISPARSE_DS_CONFIG"), "requires two real DS clients"
@@ -1595,7 +1638,10 @@ class TestHostOnload(unittest.TestCase):
         config = json.loads(Path(os.environ["HISPARSE_DS_CONFIG"]).read_text())
         config["namespace"] = f"sglang-pd-{uuid4().hex}"
         for peer in (p, d):
-            peer.store = open_store(config, require_prefix_candidate=True)
+            params = dict(config)
+            if peer is p:
+                params["native_commit_bind"] = False
+            peer.store = open_store(params, require_prefix_candidate=True)
             peer.transfer = PageTransfer(peer.store)
             self.addCleanup(peer.store.release_native_reads)
         a, b = self.req(0), self.req(1)
@@ -1622,6 +1668,163 @@ class TestHostOnload(unittest.TestCase):
                 {"mode": d.store.native_read_mode, "before": before, "after": after}
             )
         )
+
+    def test_pd_prebind_budget_and_lost_reply(self):
+        for fail in (False, True):
+            self.setUp()
+            p, d = self.adopted_peers()
+            endpoint = GrantEndpoint()
+            for peer in (p, d):
+                peer.store = self.sdk.HiSparseStore(
+                    endpoint,
+                    4096,
+                    native_read_mode="client",
+                    native_read_trusted=True,
+                    native_read_prebind="prefetch",
+                    native_read_prebind_bytes=6,
+                    integrity_mode="standard",
+                )
+                peer.transfer = PageTransfer(peer.store)
+            a, b = self.req(0), self.req(1)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            d.prepare_pd_receive(b, 5, allow_prefix=True)
+            if fail:
+                prepare = endpoint.prepare_native_reads
+
+                def lost_reply(*args, **kwargs):
+                    prepare(*args, **kwargs)
+                    raise BufferError("lost prebind reply")
+
+                with patch.object(endpoint, "prepare_native_reads", lost_reply):
+                    self.assertIn("lost prebind reply", d.accept_pd_snapshot(b)[1])
+                self.assertNotIn(1, d.requests)
+                self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+            else:
+                self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+                self.assertEqual(endpoint.prepared, [d.requests[1].pages[0, 2][1].key])
+                self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+                d.release_request(b)
+            self.assertTrue(endpoint.prepared)
+            self.assertFalse(endpoint.grants)
+            self.assertFalse(any(endpoint.refcounts.values()))
+
+    def test_pd_adopt_live_workers_cold_and_seal(self):
+        p, d = self.adopted_peers()
+        config = os.getenv("HISPARSE_DS_CONFIG")
+        namespace = f"sg-pd-{uuid4().hex}"
+        transport = GrantEndpoint()
+        if not config:
+            env = patch.dict(
+                os.environ,
+                HISPARSE_READ_POLICY="exact",
+                HISPARSE_SCOPED_READS="1",
+                HISPARSE_MERGE_TAILS="1",
+                HISPARSE_PRIVATE_TAIL_BYTES="1048576",
+                HISPARSE_ASYNC_SEAL_DEPTH="2",
+            )
+            env.start()
+            self.addCleanup(env.stop)
+        rows, pages, steps = 64, 128, 128
+        length = pages * rows
+        for peer in (p, d):
+            if config:
+                params = json.loads(Path(config).read_text())
+                params.update(namespace=namespace, profile=True)
+                if peer is p:
+                    params["native_commit_bind"] = False
+                peer.store = open_store(params, require_prefix_candidate=True)
+            else:
+                peer.store = self.sdk.HiSparseStore(
+                    transport,
+                    8 << 20,
+                    native_read_mode="client",
+                    native_read_trusted=True,
+                    native_read_prebind="all",
+                    native_commit_bind=peer is d,
+                    integrity_mode="standard",
+                    profile=True,
+                )
+            peer.transfer = PageTransfer(peer.store)
+            peer.page_size = rows
+            peer.item_size_bytes = 584
+            peer.row_layout = RowLayout.linear(rows, 584)
+            peer.mem_pool_device.index_key_bytes_per_token = 128
+            peer.req_to_token_pool.req_to_token = torch.arange(length).expand(2, -1)
+            peer.req_to_host_pool = torch.full(
+                (2, length + steps), -1, dtype=torch.int64
+            )
+            n = length if peer is p else rows
+            values = torch.arange(n).remainder(251).to(torch.uint8)
+            peer.kv_layers = {0: values[:, None].expand(-1, 584).contiguous()}
+            peer.index_layers = {
+                0: torch.full(
+                    (pages, rows * 132), 17 if peer is p else 0, dtype=torch.uint8
+                )
+            }
+            self.addCleanup(peer.store.release_native_reads)
+            self.addCleanup(peer._page_source.close)
+
+        a, b = self.req(0), self.req(1)
+        for req in (a, b):
+            req.origin_input_ids = list(range(length))
+            req.extend_end = req.kv.kv_allocated_len = length
+            req.skip_radix_cache_insert = True
+        a.bootstrap_room = b.bootstrap_room = 1 + int(uuid4().hex[:8], 16)
+        self.assertEqual(d.prepare_pd_receive(b, length, allow_prefix=True), 0)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.addCleanup(lambda: d.release_request(b) if 1 in d.requests else None)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertTrue(torch.equal(d.index_layers[0], p.index_layers[0]))
+        before = d.store.native_read_stats()
+        transport.unbound.clear()
+        transport.calls.clear()
+        for i in range(steps):
+            old = (i * 37 % pages) * rows + i % rows
+            latest = length + i
+            d.kv_layers[0][0].fill_(i)
+            d._write_rows(d.requests[1], latest, [0], d.kv_layers, decode=True)
+            if (i + 1) % rows == 0:
+                d._write_pipeline.seals.poll(drain=True)
+            plan = [(1, old, 1), (1, latest, 2)]
+            if i:
+                plan.append((1, 0, 3))
+            d._apply_plan(plan, 0)
+            if i:
+                self.assertTrue(torch.equal(d.kv_layers[0][3], p.kv_layers[0][0]))
+            self.assertTrue(torch.equal(d.kv_layers[0][1], p.kv_layers[0][old]))
+            self.assertTrue(torch.equal(d.kv_layers[0][2], d.kv_layers[0][0]))
+        after = d.store.native_read_stats()
+        d.release_request(b)
+        if config:
+            store = d.store
+            released = store.native_read_stats()
+            print(
+                json.dumps(
+                    {
+                        "mode": store.native_read_mode,
+                        "admitted": before,
+                        "decoded": after,
+                        "released": released,
+                        "sdk": store.profile_snapshot(),
+                    }
+                )
+            )
+            if store.native_read_prebind == "all":
+                self.assertEqual(released["grant_sets"], 0)
+                self.assertEqual(store.profile_snapshot()["read_prebind_keys"], pages)
+                if store.native_commit_bind and d.transfer.tail_pool is not None:
+                    self.assertEqual(after["commit_bind_installed"], steps // rows)
+                    for name in ("binds", "rpc_calls"):
+                        self.assertEqual(after.get(name, 0), before.get(name, 0), name)
+        else:
+            self.assertEqual(len(transport.calls), steps)
+            intervals = sum(len(batch) for _, _, batch in transport.calls)
+            self.assertEqual(intervals, 2 * steps + 1)
+            self.assertEqual(len(transport.prepared), pages)
+            self.assertEqual(len(transport.committed), steps // rows)
+            self.assertFalse(transport.unbound)
+            self.assertFalse(transport.grants)
 
     def test_pd_private_tail_ack_and_destination_writer(self):
         p, d = self.handoff_peers()
