@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
-from hisparse_onload.testing import NativeKVFixture, load_test_sdk
+from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
 
 SGLANG = Path(__file__).resolve().parents[3]
 SRT = SGLANG / "python/sglang/srt"
@@ -57,6 +57,8 @@ class CPUKernel:
 def cpu_modules():
     if os.environ.get("HISPARSE_DS_CONFIG"):
         from yr.datasystem import hisparse as sdk
+    elif source := os.getenv("HS_NATIVE_SDK"):
+        sdk = load("sglang_source_sdk", Path(source) / "python/yr/datasystem/hisparse.py")
     else:
         sdk = load_test_sdk()
     with patch.dict(sys.modules, {"yr.datasystem.hisparse": sdk}):
@@ -851,7 +853,7 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual((c.transfer.tail_pool.used, c.store.window_used), (0, 0))
 
     @patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2")
-    def test_private_sealing_never_applies_to_pd_or_prefill(self):
+    def test_private_sealing_never_applies_to_legacy_pd_or_prefill(self):
         from hisparse_onload.private_tail import PrivateTail
 
         c = self.c
@@ -1271,17 +1273,355 @@ class TestHostOnload(unittest.TestCase):
             c.release_request(a)
         self.assertIn(0, c.requests)
 
-    def handoff_peers(self):
+    def handoff_peers(self, mode="copy"):
         source, client = self.c, self.client
         self.setUp()
         dest = self.c
         dest.store = self.sdk.HiSparseStore(client, 128)
         dest.transfer = PageTransfer(dest.store)
         for peer in (source, dest):
-            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32)
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode=mode)
             peer.mem_pool_device.index_key_bytes_per_token = 1
             peer.mem_pool_host = SimpleNamespace(available_size=lambda: 2)
         return source, dest
+
+    def adopted_peers(self):
+        if self.sdk.__name__ == "hisparse_onload.page_store" and not hasattr(
+            self.sdk.HiSparseStore, "publish_request"
+        ):
+            self.skipTest("set HS_NATIVE_SDK to the matching DataSystem checkout")
+        return self.handoff_peers("adopt")
+
+    def test_pd_adopt_mixed_history_with_cow_and_local_replica(self):
+        p, d = self.adopted_peers()
+        a, b = self.req(0), self.req(1)
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        offer = p.handoff.senders[p.handoff.key(a)]
+        ref = offer.state.pages[0, 2][1]
+        d.index_layers[0].fill_(155)
+        d.kv_layers[0].fill_(244)
+        kv = p.store._writer
+        with patch.object(
+            kv, "get_read_only_buffers", wraps=kv.get_read_only_buffers
+        ) as data:
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        for call in data.call_args_list:
+            self.assertNotIn(ref.key, call.args[0])
+        self.assertEqual(d.index_layers[0][2].tolist(), [8, 155, 10, 155])
+        self.assertTrue(torch.equal(d.index_layers[0][:2], p.index_layers[0][:2]))
+        state = d.requests[1]
+        self.assertEqual(state.pages[0, 2], (state.inherited, ref))
+        self.assertIs(state.pages[0, 0][0], state.inherited)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertEqual(kv.exist([ref.key]), [True])
+        with (
+            patch.object(d.store, "resolve", side_effect=AssertionError),
+            patch.object(d.store, "claim_request", side_effect=AssertionError),
+        ):
+            d._apply_plan([(1, 4, 7), (1, 0, 8)], 0)
+            self.assertTrue(torch.equal(d.kv_layers[0][7], p.kv_layers[0][4]))
+            self.assertTrue(torch.equal(d.kv_layers[0][8], p.kv_layers[0][0]))
+            d._write_rows(state, 5, [0], d.kv_layers, decode=True)
+            d._apply_plan([(1, 4, 7), (1, 5, 8)], 0)
+        self.assertEqual(state.length, 6)
+        self.assertIs(state.pages[0, 2][0], state.transfer)
+        self.assertTrue(torch.equal(d.kv_layers[0][7], p.kv_layers[0][4]))
+        self.assertTrue(torch.equal(d.kv_layers[0][8], d.kv_layers[0][0]))
+        self.assertEqual(kv.exist([ref.key]), [True])
+        d.release_request(b)
+        self.assertEqual(kv.exist([ref.key]), [False])
+        self.assertFalse(any(kv.refcounts.values()))
+
+    @patch.dict(
+        os.environ, HISPARSE_PRIVATE_TAIL_BYTES="24", HISPARSE_ASYNC_SEAL_DEPTH="2"
+    )
+    def test_pd_adopt_decode_backup_and_sealing(self):
+        p, d = self.adopted_peers()
+        a, b = self.req(0), self.req(1)
+        self.addCleanup(d._page_source.close)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        state = d.requests[1]
+        state.direct_ready = True
+        d.req_to_host_pool = torch.full((2, 144), -1)
+        d._set_logical_rows(1, 5)
+        d.req_to_device_buffer[1, d.device_buffer_size] = 0
+
+        def backup(seq):
+            d._eager_backup_previous_token(
+                None, None, torch.tensor([seq]), torch.tensor([1])
+            )
+
+        backup(6)
+        self.assertEqual(state.length, 5)
+        for pos in range(5, 133):
+            d.kv_layers[0][0].fill_(pos)
+            backup(pos + 2)
+            self.assertEqual(state.length, pos + 1)
+            self.assertEqual(d.req_to_host_pool[1, pos].item(), pos)
+            d._apply_plan([(1, 4, 7), (1, pos, 8), (1, pos - 1, 9)], 0)
+            self.assertTrue(torch.equal(d.kv_layers[0][7], p.kv_layers[0][4]))
+            self.assertEqual(d.kv_layers[0][8].tolist(), [pos] * 3)
+            if pos > 5:
+                self.assertEqual(d.kv_layers[0][9].tolist(), [pos - 1] * 3)
+        self.assertIsNotNone(state.seals)
+        d.release_request(b)
+        self.assertEqual(d.store.window_used, 0)
+        self.assertEqual(d.transfer.tail_pool.used, 0)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_cancel_or_racing_request(self):
+        p, d = self.adopted_peers()
+        a, b = self.req(0), self.req(1)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        ticket = d.handoff.ticket(b)
+        self.assertEqual(p.poll_pd_snapshot(a, True), "failed")
+        self.assertIsNotNone(d.accept_pd_snapshot(b)[1])
+        self.assertNotIn(1, d.requests)
+        d.cancel_pd_receive(b)
+        a.bootstrap_room += 1
+        b.bootstrap_room += 1
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        other, nonce, _ = d.handoff.receivers[d.handoff.key(b)]
+        self.assertNotEqual(ticket, other)
+        d.store.claim_request(other, nonce)
+        with self.assertRaises(self.sdk.CommitConflict):
+            p.store.claim_request(other, nonce)
+        self.assertEqual(p.poll_pd_snapshot(a, True), "pending")
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        p.handoff.senders[p.handoff.key(a)].last_check = 0
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        d.release_request(b)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_aligned_no_ingress(self):
+        for private in (True, False):
+            self.setUp()
+            p, d = self.adopted_peers()
+            a, b = self.req(0), self.req(1)
+            for req in (a, b):
+                req.origin_input_ids = list(range(4))
+                req.kv.kv_allocated_len = 4
+                req.skip_radix_cache_insert = private
+            d.mem_pool_host.available_size = lambda: 0
+            self.assertEqual(d.prepare_pd_receive(b, 4, allow_prefix=True), 0)
+            self.assertEqual(d.pd_prefix_tokens(b), 4)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertIsNotNone(d.requests[1].inherited)
+            d.mem_pool_host.allocated_host_indices = lambda *args: torch.empty(0)
+            d.req_to_host_pool_allocated_len = torch.zeros(2, dtype=torch.int64)
+            d.admit_request_direct(b)
+            self.assertEqual(d.req_to_host_pool[1, :4].tolist(), list(range(4)))
+            d._apply_plan([(1, 3, 10)], 0)
+            self.assertTrue(torch.equal(d.kv_layers[0][10], p.kv_layers[0][3]))
+            d.release_request(b)
+
+    @patch.dict(os.environ, HISPARSE_WRITE_PIPELINE="2")
+    def test_pd_adopt_retry_interrupted_publication_and_cancel(self):
+        p, _ = self.adopted_peers()
+        self.addCleanup(p._page_source.close)
+        a = self.req(0)
+        a.skip_radix_cache_insert = True
+        with patch.object(p.store, "publish_request", side_effect=OSError("offline")):
+            self.assertIn("offline", p.publish_pd_snapshot(a))
+        ticket = p.handoff.ticket(a)
+        self.assertEqual(p.store.request_status(ticket), "missing")
+        self.assertEqual(p.poll_pd_snapshot(a, True), "failed")
+        self.assertEqual(p.store.request_status(ticket), "cancelled")
+        self.assertFalse(p.handoff.senders)
+        self.assertEqual(p.store.window_used, 0)
+
+    def test_pd_adopt_rejects_slot_change_after_ack(self):
+        p, d = self.adopted_peers()
+        a, b = self.req(0), self.req(1)
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        key = d.handoff.key(b)
+        ticket, nonce, _ = d.handoff.receivers[key]
+        claim = d.store.claim_request(ticket, nonce)
+        with patch.object(claim, "ack", side_effect=OSError("retry")):
+            self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+        b.kv.req_pool_idx = 0
+        self.assertIn("slot changed", d.accept_pd_snapshot(b)[1])
+        self.assertFalse(d.requests)
+        d.handoff.detached[key].retry_at = 0
+        d.handoff.reap()
+        self.assertFalse(d.handoff.detached)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_invalid_metadata_never_publishes_slot(self):
+        p, d = self.adopted_peers()
+        a, b = self.req(0), self.req(1)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        ticket, nonce, _ = d.handoff.receivers[d.handoff.key(b)]
+        claim = d.store.claim_request(ticket, nonce)
+        claim.metadata["sglang_dsa"]["last_page_rows"] = 2
+        self.assertIn("metadata", d.accept_pd_snapshot(b)[1])
+        self.assertNotIn(1, d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_adopt_ack_lost_and_receiver_cancel(self):
+        for cancel in (False, True):
+            self.setUp()
+            p, d = self.adopted_peers()
+            a, b = self.req(0), self.req(1)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            d.prepare_pd_receive(b, 5, allow_prefix=True)
+            key = d.handoff.key(b)
+            ticket, nonce, _ = d.handoff.receivers[key]
+            claim = d.store.claim_request(ticket, nonce)
+            ref = claim.shards["2/kv0"]
+            ack = claim.ack
+
+            def lose_ack(ack=ack):
+                ack()
+                raise OSError("ack reply lost")
+
+            with patch.object(claim, "ack", side_effect=lose_ack):
+                self.assertEqual(d.accept_pd_snapshot(b), (False, None))
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertNotIn(1, d.requests)
+            d.handoff.receipts[key].retry_at = 0
+            if cancel:
+                d.cancel_pd_receive(b)
+                d.handoff.reap()
+                self.assertFalse(d.handoff.detached)
+            else:
+                self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+                d._apply_plan([(1, 4, 10)], 0)
+                d.release_request(b)
+            self.assertEqual(p.store._writer.exist([ref.key]), [False])
+            self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_SCOPED_READS="1")
+    def test_pd_adopt_native_sparse_ranges(self):
+        class Endpoint(NativeKVFixture):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def supports_native_reads(self):
+                return True
+
+            def native_read_intervals(self, mode, intervals, *, trusted):
+                class Batch(list):
+                    native_calls = 1
+
+                    def compact_view(self, start, count):
+                        return b"".join(
+                            part.data for part in self[start : start + count]
+                        )
+
+                self.calls.append((mode, trusted, list(intervals)))
+                return Batch(
+                    Buffer(self.objects[k][o : o + n]) for k, o, n in intervals
+                )
+
+            def release_native_reads(self):
+                pass
+
+        for mode in ("worker", "client"):
+            self.setUp()
+            p, d = self.adopted_peers()
+            local, owner = Endpoint(), Endpoint()
+            local.objects = owner.objects
+            for peer in (p, d):
+                peer.store = self.sdk.HiSparseStore(
+                    local,
+                    4096,
+                    owner_client=owner,
+                    native_read_mode=mode,
+                    native_read_trusted=mode == "client",
+                    integrity_mode="standard",
+                )
+                peer.transfer = PageTransfer(peer.store)
+            a, b = self.req(0), self.req(1)
+            for req in (a, b):
+                req.origin_input_ids = list(range(9))
+                req.kv.kv_allocated_len = 9
+                req.skip_radix_cache_insert = True
+            self.assertEqual(d.prepare_pd_receive(b, 9, allow_prefix=True), 2)
+            self.assertIsNone(p.publish_pd_snapshot(a))
+            endpoint = owner if mode == "client" else local
+            endpoint.calls.clear()
+            d.kv_layers[0].zero_()
+            d.index_layers[0].zero_()
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertTrue(torch.equal(d.index_layers[0][:4], p.index_layers[0][:4]))
+            self.assertLessEqual(len(endpoint.calls), 2)
+            self.assertEqual(
+                sum(n for _, _, ranges in endpoint.calls for _, _, n in ranges), 18
+            )
+            endpoint.calls.clear()
+            plan = [(1, i, 10 + i // 2) for i in (0, 2, 4, 8)]
+            with (
+                patch.object(owner, "get", side_effect=AssertionError),
+                patch.object(local, "get", side_effect=AssertionError),
+            ):
+                for _ in range(128):
+                    d._apply_plan(plan, 0)
+            self.assertEqual(len(endpoint.calls), 128)
+            for sent, trusted, ranges in endpoint.calls:
+                self.assertEqual((sent, trusted), (mode, mode == "client"))
+                self.assertEqual([n for _, _, n in ranges], [3, 3, 3, 3])
+            for _, pos, target in plan:
+                self.assertTrue(
+                    torch.equal(d.kv_layers[0][target], p.kv_layers[0][pos])
+                )
+            d._write_rows(d.requests[1], 9, [1], d.kv_layers, decode=True)
+            endpoint.calls.clear()
+            d._apply_plan(plan, 0)
+            self.assertEqual(len(endpoint.calls), 1)
+            self.assertEqual(sum(n for _, _, n in endpoint.calls[0][2]), 12)
+            self.assertTrue(torch.equal(d.kv_layers[0][14], p.kv_layers[0][8]))
+            d.release_request(b)
+
+    @unittest.skipUnless(
+        os.getenv("HISPARSE_DS_CONFIG"), "requires two real DS clients"
+    )
+    def test_pd_adopt_live_workers(self):
+        p, d = self.adopted_peers()
+        config = json.loads(Path(os.environ["HISPARSE_DS_CONFIG"]).read_text())
+        config["namespace"] = f"sglang-pd-{uuid4().hex}"
+        for peer in (p, d):
+            peer.store = open_store(config, require_prefix_candidate=True)
+            peer.transfer = PageTransfer(peer.store)
+            self.addCleanup(peer.store.release_native_reads)
+        a, b = self.req(0), self.req(1)
+        a.skip_radix_cache_insert = b.skip_radix_cache_insert = True
+        a.bootstrap_room = b.bootstrap_room = 1 + int(uuid4().hex[:8], 16)
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        d.index_layers[0].zero_()
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.addCleanup(d.release_request, b)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertTrue(torch.equal(d.index_layers[0][:2], p.index_layers[0][:2]))
+        d._write_rows(d.requests[1], 5, [0], d.kv_layers, decode=True)
+        plan = [(1, i, i + 8) for i in (0, 2, 4, 5)]
+        d._apply_plan(plan, 0)
+        before = d.store.native_read_stats()
+        for _ in range(128):
+            d._apply_plan(plan, 0)
+        after = d.store.native_read_stats()
+        for _, pos, dst in plan:
+            self.assertTrue(torch.equal(d.kv_layers[0][dst], p.kv_layers[0][pos % 5]))
+        print(
+            json.dumps(
+                {"mode": d.store.native_read_mode, "before": before, "after": after}
+            )
+        )
 
     def test_pd_private_tail_ack_and_destination_writer(self):
         p, d = self.handoff_peers()

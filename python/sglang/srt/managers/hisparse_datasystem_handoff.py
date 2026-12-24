@@ -24,6 +24,7 @@ class _Offer:
     last_check: float = 0.0
     failed: bool = False
     retry_delay: float = 0.01
+    publication: tuple | None = None
 
 
 @dataclass
@@ -36,6 +37,7 @@ class _Receipt:
     retry_at: float = 0
     delay: float = 0.01
     cache_transfer: object = None
+    slot: int | None = None
 
     def defer(self):
         jitter = 0.75 + int(self.ticket[-2:], 16) / 1020
@@ -44,7 +46,12 @@ class _Receipt:
 
 
 class DataSystemPDHandoff:
-    def __init__(self, coord, secret, timeout=120, *, namespace="hisparse"):
+    def __init__(
+        self, coord, secret, timeout=120, *, namespace="hisparse", mode="copy"
+    ):
+        if mode not in ("copy", "adopt"):
+            raise ValueError("pd_handoff_mode must be copy or adopt")
+        self.mode = mode
         if not isinstance(secret, str) or len(bytes.fromhex(secret)) != 32:
             raise ValueError("pd_handoff_secret must contain 32 hexadecimal bytes")
         if not 0 < timeout <= 86400:
@@ -62,12 +69,26 @@ class DataSystemPDHandoff:
     def key(req):
         return req.rid, req.bootstrap_host, req.bootstrap_port, req.bootstrap_room
 
+    def _claim(self, ticket, nonce):
+        store = self.coord.store
+        if self.mode == "adopt":
+            return store.claim_request(ticket, nonce)
+        return store.claim_handoff(ticket, nonce)
+
+    def _status(self, ticket):
+        store = self.coord.store
+        if self.mode == "adopt":
+            return store.request_status(ticket)
+        return store.handoff_status(ticket)
+
     def ticket(self, req):
         c = self.coord
         if not req.bootstrap_host or req.bootstrap_room is None:
             raise ValueError("DataSystem handoff requires a unique PD bootstrap room")
         context = (
-            "sglang-dsa-handoff-v1",
+            "sglang-dsa-request-v1"
+            if self.mode == "adopt"
+            else "sglang-dsa-handoff-v1",
             self.namespace,
             c.compatibility_id,
             req.bootstrap_host,
@@ -94,18 +115,21 @@ class DataSystemPDHandoff:
         ).hexdigest()
 
     def prepare(self, req, length):
-        skip = (length - 1) // self.coord.page_size * self.coord.page_size
+        page_size = self.coord.page_size
+        # Both native senders require a page-aligned prefix, including full hits.
+        skip = length if self.mode == "adopt" else length - 1
+        skip = skip // page_size * page_size
+        required = page_size if length != skip else 0
         key = self.key(req)
-        if (
-            key not in self.receivers
-            and self.coord.mem_pool_host.available_size() >= self.coord.page_size
+        if key not in self.receivers and (
+            not required or self.coord.mem_pool_host.available_size() >= required
         ):
             self.receivers[key] = (
                 self.ticket(req),
                 secrets.token_hex(32),
                 skip,
             )
-        return self.coord.page_size
+        return required
 
     def _index_layout(self, tensor):
         c = self.coord
@@ -118,6 +142,61 @@ class DataSystemPDHandoff:
             (Segment(0, key, key), Segment(c.page_size * key, scale, scale)),
         )
 
+    def _metadata(self, length, shared):
+        c = self.coord
+        return {
+            "length": length,
+            "public": shared,
+            "sglang_dsa": {
+                "schema": 1,
+                "layout": c.compatibility_id,
+                "page_rows": c.page_size,
+                "row_bytes": c.item_size_bytes,
+                "roles": sorted(c.shards),
+                "private_start": len(shared) * c.page_size,
+                "last_page_rows": (length - 1) % c.page_size + 1,
+            },
+        }
+
+    def _private_pages(self, state, logical, first):
+        c = self.coord
+        if first == len(logical):
+            return {}
+        pages = range(first, len(logical), c.page_size)
+        refs = {
+            f"{start // c.page_size}/kv{layer}": state.pages[
+                layer, start // c.page_size
+            ][1]
+            for start in pages
+            for layer in c.kv_layers
+        }
+        layouts = {
+            layer: self._index_layout(tensor)
+            for layer, tensor in c.index_layers.items()
+        }
+        if not layouts:
+            return refs
+
+        def writes():
+            for start in pages:
+                rows = logical[start : start + c.page_size]
+                pairs = list(zip(rows, range(len(rows))))
+                for layer, layout in layouts.items():
+                    name = f"{start // c.page_size}/index{layer}"
+                    args = (
+                        name,
+                        c.index_layers[layer],
+                        layout,
+                        layout,
+                        pairs,
+                        layout.page_bytes,
+                    )
+                    yield name, state.transfer, args, {}
+
+        largest = max(layout.page_bytes for layout in layouts.values())
+        refs.update(c._write_pipeline.write_entries(state.transfer, writes(), largest))
+        return refs
+
     def publish(self, req):
         c = self.coord
         ticket = self.ticket(req)
@@ -125,6 +204,9 @@ class DataSystemPDHandoff:
         if existing is not None:
             if existing.ticket != ticket:
                 raise CommitConflict("PD attempt changed after its snapshot was sealed")
+            if existing.publication is not None:
+                c.store.publish_request(ticket, *existing.publication)
+                existing.publication = None
             return
         length = len(req.origin_input_ids)
         logical = c.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :length].long()
@@ -142,33 +224,34 @@ class DataSystemPDHandoff:
                 logical_rows=logical,
             )
             shared = keys[: len(state.holds)]
-            private = {}
-            for start in range(len(shared) * c.page_size, length, c.page_size):
-                page = start // c.page_size
-                for layer in c.kv_layers:
-                    private[f"{page}/kv{layer}"] = state.pages[layer, page][1]
-                rows = logical[start : start + c.page_size]
-                pairs = list(zip(rows, range(len(rows))))
-                for layer, tensor in c.index_layers.items():
-                    layout = self._index_layout(tensor)
-                    name = f"{page}/index{layer}"
-                    private[name] = state.transfer.write(
-                        name, tensor, layout, layout, pairs, layout.page_bytes
-                    )
+            private = self._private_pages(state, logical, len(shared) * c.page_size)
         except DrainError:
             c._undrained_holds.append(state)
             raise
         except BaseException:
             state.close()
             raise
-        self.senders[self.key(req)] = _Offer(
+        offer = self.senders[self.key(req)] = _Offer(
             ticket, state, time.monotonic() + self.timeout
         )
         try:
-            state.owner.seal_handoff(
-                ticket, private, {"length": length, "public": shared}
-            )
-        except CommitConflict:
+            if self.mode == "adopt":
+                entries = {
+                    f"{page}/{role}": (c.store, ref)
+                    for page, hold in enumerate(state.holds)
+                    for role, ref in hold.items()
+                }
+                entries.update(
+                    {name: (state.owner.store, ref) for name, ref in private.items()}
+                )
+                offer.publication = (entries, self._metadata(length, shared))
+                c.store.publish_request(ticket, *offer.publication)
+                offer.publication = None
+            else:
+                state.owner.seal_handoff(
+                    ticket, private, {"length": length, "public": shared}
+                )
+        except (CommitConflict, ValueError):
             # A ticket owned by an earlier producer must not be cancelled here.
             del self.senders[self.key(req)]
             state.close()
@@ -187,7 +270,7 @@ class DataSystemPDHandoff:
         offer.last_check = now
         try:
             result = self._settle(offer)
-        except (RuntimeError, OSError) as exc:
+        except (BufferError, RuntimeError, OSError) as exc:
             if offer.retry_delay == 0.01:
                 logger.warning(
                     "DataSystem snapshot receipt lookup or retirement failed: %s", exc
@@ -201,12 +284,23 @@ class DataSystemPDHandoff:
         return result
 
     def _settle(self, offer):
-        status = self.coord.store.handoff_status(offer.ticket)
+        store = self.coord.store
+        if offer.publication is not None:
+            try:
+                store.publish_request(offer.ticket, *offer.publication)
+            except CommitConflict:
+                offer.state.close()
+                return "failed"
+            offer.publication = None
+        status = self._status(offer.ticket)
         if status in ("missing", "offered") and (
             offer.failed or time.monotonic() >= offer.deadline
         ):
             try:
-                cancelled = offer.state.owner.cancel_handoff(offer.ticket)
+                if self.mode == "adopt":
+                    cancelled = store.cancel_request(offer.ticket)
+                else:
+                    cancelled = offer.state.owner.cancel_handoff(offer.ticket)
             except ValueError:
                 if status != "missing":
                     raise
@@ -215,8 +309,12 @@ class DataSystemPDHandoff:
             if cancelled:
                 status = "cancelled"
         if status in ("acked", "cancelled", "aborted"):
-            offer.state.owner.finish_handoff(offer.ticket)
-            offer.state.release_holds()
+            if self.mode == "adopt":
+                store.finish_request(offer.ticket)
+                offer.state.close()
+            else:
+                offer.state.owner.finish_handoff(offer.ticket)
+                offer.state.release_holds()
         else:
             return "pending"
         return "acked" if status == "acked" else "failed"
@@ -248,37 +346,37 @@ class DataSystemPDHandoff:
                 continue
             if receipt.claim is None:
                 try:
-                    receipt.claim = self.coord.store.claim_handoff(
-                        receipt.ticket, receipt.nonce
-                    )
+                    receipt.claim = self._claim(receipt.ticket, receipt.nonce)
                     receipt.error = "cancelled before import"
                 except (KeyError, CommitConflict):
                     del self.detached[key]
                     continue
-                except (OSError, RuntimeError):
+                except (BufferError, OSError, RuntimeError):
                     receipt.defer()
                     continue
             if self._finish(receipt):
                 try:
                     if receipt.state:
                         receipt.state.close()
-                except (OSError, RuntimeError):
+                except (BufferError, OSError, RuntimeError):
                     receipt.defer()
                     continue
                 del self.detached[key]
 
     def _finish(self, receipt):
-        if receipt.cache_transfer is not None:
-            receipt.cache_transfer.discard_host_cache()
-            receipt.cache_transfer = None
         try:
+            if receipt.cache_transfer is not None:
+                receipt.cache_transfer.discard_host_cache()
+                receipt.cache_transfer = None
             if receipt.error is None:
                 receipt.claim.ack()
             else:
                 receipt.claim.abort()
         except CommitConflict:
+            if self.mode == "adopt":
+                raise
             try:
-                status = self.coord.store.handoff_status(receipt.ticket)
+                status = self._status(receipt.ticket)
             except (OSError, RuntimeError):
                 status = "unknown"
             if status in ("acked", "aborted", "cancelled"):
@@ -302,6 +400,60 @@ class DataSystemPDHandoff:
         del self.receipts[key], self.receivers[key]
         return True, receipt.error
 
+    def _index_reads(self, claim, logical, first):
+        c = self.coord
+        layouts = {
+            layer: self._index_layout(tensor)
+            for layer, tensor in c.index_layers.items()
+        }
+        for start in range(first, len(logical), c.page_size):
+            page = start // c.page_size
+            pairs = list(enumerate(logical[start : start + c.page_size]))
+            for layer, tensor in c.index_layers.items():
+                layout = layouts[layer]
+                ref = claim.shards[f"{page}/index{layer}"]
+                if ref.size != layout.page_bytes:
+                    raise ValueError("incompatible handoff indexer page")
+                yield ref, tensor, layout, layout, pairs
+
+    def _install_pages(self, receipt, logical, first):
+        if not receipt.claim.shards:
+            return
+        c = self.coord
+        claim, state = receipt.claim, receipt.state
+        for start in range(first, len(logical), c.page_size):
+            for layer in c.kv_layers:
+                ref = claim.shards[f"{start // c.page_size}/kv{layer}"]
+                if ref.size != c.row_layout.page_bytes:
+                    raise ValueError("incompatible handoff KV page")
+
+        if self.mode == "adopt":
+            transfer = state.inherited = c.transfer.for_store(claim.adopt())
+        else:
+            transfer = c.transfer.for_store(claim.store)
+        receipt.cache_transfer = transfer
+        transfer.gather_batch(
+            self._index_reads(claim, logical, first),
+            request_id=state.request_id,
+        )
+        transfer.discard_host_cache()
+        receipt.cache_transfer = None
+
+        for start in range(first, len(logical), c.page_size):
+            page = start // c.page_size
+            for layer in c.kv_layers:
+                name = f"{page}/kv{layer}"
+                ref = claim.shards[name]
+                if state.inherited is not None:
+                    state.pages[layer, page] = state.inherited, ref
+                else:
+                    with claim.store.acquire_read(ref) as lease:
+                        payload = bytes(lease.view)
+                    state.pages[layer, page] = (
+                        state.transfer,
+                        state.owner.put(name, payload),
+                    )
+
     def accept(self, req):
         key = self.key(req)
         if key not in self.receivers:
@@ -311,6 +463,9 @@ class DataSystemPDHandoff:
         slot = req.kv.req_pool_idx
         receipt = self.receipts.get(key)
         if receipt:
+            if receipt.slot != slot or slot in c.requests:
+                self.cancel_receiver(key)
+                return True, "DataSystem receiver slot changed during import"
             if time.monotonic() < receipt.retry_at:
                 return False, None
             if receipt.claim is not None:
@@ -318,9 +473,9 @@ class DataSystemPDHandoff:
         if slot in c.requests:
             raise RuntimeError("DataSystem request slot already occupied")
         if receipt is None:
-            receipt = self.receipts[key] = _Receipt(ticket, nonce)
+            receipt = self.receipts[key] = _Receipt(ticket, nonce, slot=slot)
         try:
-            receipt.claim = c.store.claim_handoff(ticket, nonce)
+            receipt.claim = self._claim(ticket, nonce)
         except (CommitConflict, KeyError, ValueError):
             del self.receipts[key]
             raise
@@ -333,57 +488,52 @@ class DataSystemPDHandoff:
             length = req.kv.kv_allocated_len
             keys = claim.metadata["public"]
             if (
-                claim.metadata["length"] != length
+                type(length) is not int
+                or not 0 < length == len(req.origin_input_ids)
+                or claim.metadata["length"] != length
                 or not isinstance(keys, list)
                 or keys != c._prefix_keys(req, length)[: len(keys)]
+                or (
+                    self.mode == "adopt"
+                    and claim.metadata != self._metadata(length, keys)
+                )
             ):
                 raise ValueError("incompatible DataSystem handoff metadata")
-            private_start = len(keys) * c.page_size
-            expected = {
-                f"{start // c.page_size}/{role}"
-                for start in range(private_start, length, c.page_size)
+            first = 0 if self.mode == "adopt" else len(keys) * c.page_size
+            pages = range(first, length, c.page_size)
+            if len(claim.shards) != len(pages) * len(c.shards) or any(
+                f"{start // c.page_size}/{role}" not in claim.shards
+                for start in pages
                 for role in c.shards
-            }
-            if set(claim.shards) != expected:
-                raise ValueError("incomplete DataSystem private snapshot")
+            ):
+                raise ValueError("incomplete DataSystem snapshot")
             logical = c.req_to_token_pool.req_to_token[slot, :length].tolist()
-            with ExitStack() as releasing:
-                state.holds = c._retain_prefix(keys, releasing) if keys else []
-                releasing.pop_all()
-            if len(state.holds) != len(keys):
-                raise KeyError("missing DataSystem snapshot dependency")
-            c._bind_prefix(state, logical)
-            transfer = c.transfer.for_store(claim.store)
-            if getattr(transfer, "host_cache", None) is not None:
-                receipt.cache_transfer = transfer
-            for start in range(private_start, length, c.page_size):
-                page = start // c.page_size
-                for layer in c.kv_layers:
-                    name = f"{page}/kv{layer}"
-                    ref = claim.shards[name]
-                    if ref.size != c.row_layout.page_bytes:
-                        raise ValueError("incompatible private KV page")
-                    with claim.store.acquire_read(ref) as lease:
-                        payload = bytes(lease.view)
-                    state.pages[layer, page] = (
-                        state.transfer,
-                        state.owner.put(name, payload),
-                    )
-                rows = logical[start : start + c.page_size]
-                pairs = list(enumerate(rows))
-                for layer, tensor in c.index_layers.items():
-                    layout = self._index_layout(tensor)
-                    ref = claim.shards[f"{page}/index{layer}"]
-                    if ref.size != layout.page_bytes:
-                        raise ValueError("incompatible private indexer page")
-                    transfer.gather(
-                        ref, tensor, layout, layout, pairs, request_id=req.rid
-                    )
+            if (
+                len(logical) != length
+                or len(set(logical)) != length
+                or any(row < 0 for row in logical)
+            ):
+                raise ValueError("incomplete local DataSystem index mapping")
+            if self.mode == "copy":
+                with ExitStack() as releasing:
+                    state.holds = c._retain_prefix(keys, releasing) if keys else []
+                    releasing.pop_all()
+                if len(state.holds) != len(keys):
+                    raise KeyError("missing DataSystem snapshot dependency")
+                c._bind_prefix(state, logical)
+            self._install_pages(receipt, logical, first)
             state.length = state.pd_prefix_len = length
             state.handoff_key = self.key(req)
         except DrainError:
             c._undrained_holds.append(receipt)
             raise
-        except (BufferError, KeyError, RuntimeError, OSError, ValueError) as exc:
-            receipt.error = f"DataSystem private snapshot import failed: {exc}"
+        except (
+            BufferError,
+            KeyError,
+            RuntimeError,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            receipt.error = f"DataSystem snapshot import failed: {exc}"
         return self._confirm(key, receipt, slot)

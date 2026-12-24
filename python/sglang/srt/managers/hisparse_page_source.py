@@ -29,6 +29,7 @@ class RequestPages:
     pd_prefix_len: int = 0
     holds: list = field(default_factory=list)
     handoff_key: tuple | None = None
+    inherited: PageTransfer | None = None
     direct_ready: bool = False
     retired: list = field(default_factory=list)
     seals: DeferredSeals | None = None
@@ -51,8 +52,11 @@ class RequestPages:
 
     def release_drained(self):
         self.seals = None
-        if getattr(self.transfer, "host_cache", None) is not None:
-            self.transfer.discard_host_cache()
+        if self.inherited is not None:
+            self.inherited.discard_host_cache()
+            self.inherited.store.close()
+            self.inherited = None
+        self.transfer.discard_host_cache()
         limit = getattr(self.owner, "max_close_batch_size", None)
         if type(limit) is int:
             size = int(os.environ.get("HISPARSE_CLOSE_BATCH_SIZE", "256"))
@@ -145,8 +149,18 @@ class DataSystemPageSource:
                     for layer in self.kv_layers
                 )
                 tail_valid = None
-                if decode and offset + count < self.page_size and getattr(transfer, "tail_pool", None):
+                if (
+                    decode
+                    and offset + count < self.page_size
+                    and getattr(transfer, "tail_pool", None)
+                ):
                     tail_valid = (1 << (offset + count)) - 1
+                inherited = state.inherited
+                fork = (
+                    offset
+                    and inherited is not None
+                    and start + consumed == state.pd_prefix_len
+                )
                 shards = self._write_pipeline.write_layers(
                     transfer,
                     op_id,
@@ -155,12 +169,18 @@ class DataSystemPageSource:
                     pairs,
                     self.page_size * self.item_size_bytes,
                     tail_valid=tail_valid,
+                    base_store=inherited.store if fork else None,
                     complete=(
                         decode
                         and offset + count == self.page_size
-                        and not state.direct_ready
-                        and not state.pd_prefix_len
-                        and state.handoff_key is None
+                        and (
+                            inherited is not None
+                            or (
+                                not state.direct_ready
+                                and not state.pd_prefix_len
+                                and state.handoff_key is None
+                            )
+                        )
                     ),
                 )
             for layer in self.kv_layers:
@@ -172,7 +192,12 @@ class DataSystemPageSource:
             consumed += count
         for key, (_, ref) in changes.items():
             previous = state.pages.get(key)
-            if previous and previous[1] != ref and not isinstance(previous[1], PrivateTail):
+            if (
+                previous
+                and previous[0] is state.transfer
+                and previous[1] != ref
+                and not isinstance(previous[1], PrivateTail)
+            ):
                 state.retired.append(previous)
         state.pages.update(changes)
         state.length += length

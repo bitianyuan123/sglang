@@ -119,6 +119,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
         self.compatibility_id = params.pop("compatibility_id", None)
         secret_env = params.pop("pd_handoff_secret_env", None)
         timeout = params.pop("pd_handoff_timeout", 120)
+        handoff_mode = params.pop("pd_handoff_mode", "copy")
+        if handoff_mode != "copy" and secret_env is None:
+            raise ValueError("pd_handoff_mode requires pd_handoff_secret_env")
         if "pd_handoff_secret" in params:
             raise ValueError("configure pd_handoff_secret_env to read the handoff key")
         if secret_env is not None:
@@ -138,7 +141,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     "DataSystem P/D handoff requires compatibility_id and single-rank DSA"
                 )
             self.handoff = DataSystemPDHandoff(
-                self, secret, timeout, namespace=params["namespace"]
+                self, secret, timeout, namespace=params["namespace"], mode=handoff_mode
             )
         if self.compatibility_id is not None and (
             not isinstance(self.compatibility_id, str) or not self.compatibility_id
@@ -157,6 +160,17 @@ class DataSystemCoordinator(HiSparseCoordinator):
         self.store = open_store(
             params, require_prefix_candidate=bool(self.compatibility_id)
         )
+        if handoff_mode == "adopt" and not all(
+            callable(getattr(self.store, name, None))
+            for name in (
+                "publish_request",
+                "claim_request",
+                "request_status",
+                "cancel_request",
+                "finish_request",
+            )
+        ):
+            raise ValueError("DataSystem SDK lacks request handoff support")
         super().__init__(**kwargs, ingress_tokens=ingress)
         self.transfer = PageTransfer(self.store)
         self.row_layout = RowLayout.linear(self.page_size, self.item_size_bytes)
@@ -631,7 +645,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
         allocated = self.mem_pool_host.allocated_host_indices(
             self.req_to_host_pool, slot, self.req_to_host_pool_allocated_len[slot]
         )
-        self.mem_pool_host.free(allocated)
+        if allocated.numel():
+            self.mem_pool_host.free(allocated)
         self.req_to_host_pool_allocated_len[slot] = 0
         self._set_logical_rows(slot, length)
         self.requests[slot].direct_ready = True
