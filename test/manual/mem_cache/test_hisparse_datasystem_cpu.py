@@ -1268,6 +1268,254 @@ class TestHostOnload(unittest.TestCase):
         claim = d.store.claim_handoff(ticket, nonce)
         return p, d, a, b, claim
 
+    def test_pd_producer_retains_verified_public_pages_as_one_group(self):
+        for enabled, calls in (("1", 1), ("0", 7)):
+            with (
+                self.subTest(enabled=enabled),
+                patch.dict(os.environ, HISPARSE_PD_PUBLIC_BATCH=enabled),
+            ):
+                self.setUp()
+                client = self.client
+                with patch.object(
+                    client, "increase_refs", wraps=client.increase_refs
+                ) as retain:
+                    p, d, a, b, _ = self.adopt_peers(length=14)
+                self.assertEqual(retain.call_count, calls)
+                self.assertEqual(sum(client.refcounts.values()), 14)
+                self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+                with patch.object(
+                    client, "decrease_refs", wraps=client.decrease_refs
+                ) as release:
+                    self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+                self.assertEqual(release.call_count, calls)
+                self.assertEqual(sum(client.refcounts.values()), 14)
+                d.release_request(b)
+                self.assertFalse(any(client.refcounts.values()))
+
+    @patch.dict(os.environ, HISPARSE_PD_PUBLIC_BATCH="1")
+    def test_pd_grouped_public_release_retries_only_outstanding_keys(self):
+        p, d, a, b, _ = self.adopt_peers()
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        client = p.store._writer
+        release = client.decrease_refs
+
+        def partial(keys):
+            release(keys[:-1])
+            return keys[-1:]
+
+        with patch.object(client, "decrease_refs", side_effect=partial):
+            self.assertEqual(p.poll_pd_snapshot(a, False), "pending")
+        next(iter(p.handoff.senders.values())).last_check = 0
+        with patch.object(client, "decrease_refs", wraps=release) as retry:
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertEqual(len(retry.call_args.args[0]), 1)
+        d.release_request(b)
+        self.assertFalse(any(client.refcounts.values()))
+
+    @patch.dict(os.environ, HISPARSE_PD_PUBLIC_BATCH="1")
+    def test_pd_producer_rejects_changed_manifest_before_publication(self):
+        p, _ = self.handoff_peers()
+        p.handoff = self.coord.DataSystemPDHandoff(p, "ab" * 32, mode="adopt")
+        a = self.req(0)
+        publish = p._publish_page
+
+        def swapped(*args):
+            page = publish(*args)
+            return {"kv0": page["index0"], "index0": page["kv0"]}
+
+        with patch.object(p, "_publish_page", side_effect=swapped):
+            self.assertIn("prefix changed", p.publish_pd_snapshot(a))
+        self.assertFalse(p.handoff.senders)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_same_size_private_role_substitution_cannot_activate(self):
+        p, d, a, b, claim = self.adopt_peers()
+        claim.shards = dict(claim.shards)
+        claim.shards["2/index1"] = claim.shards.pop("2/index0")
+        done, error = d.accept_pd_snapshot(b)
+        self.assertTrue(done)
+        self.assertIn("2/index0", error)
+        self.assertNotIn(1, d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_index_batch_limits_and_late_failure(self):
+        for size in ("0", "1025", "invalid"):
+            with (
+                self.subTest(size=size),
+                patch.dict(os.environ, HISPARSE_PD_INDEX_BATCH=size),
+                self.assertRaises(ValueError),
+            ):
+                self.coord.DataSystemPDHandoff(self.c, "ab" * 32)
+        with patch.dict(os.environ, HISPARSE_PD_INDEX_BATCH="2"):
+            p, d, a, b, _ = self.adopt_peers(length=9)
+        with patch.object(
+            d.transfer,
+            "gather_batch",
+            side_effect=[None, RuntimeError("late index failure")],
+        ):
+            done, error = d.accept_pd_snapshot(b)
+        self.assertTrue(done)
+        self.assertIn("late index failure", error)
+        self.assertEqual(d.handoff.stats["index_batches"], 1)
+        self.assertNotIn(1, d.requests)
+        self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def _pd_direct_peers(self, mode, *, entries=32):
+        from hisparse_onload import ReadPolicy
+        from onload_tests.r9_client_loopback import setup
+
+        channel, reader = setup(mode, source="prepared", batch=2, entries=entries)
+        p, d = self.handoff_peers()
+        d.store = reader
+        p.store = self.sdk.HiSparseStore(
+            channel.kv, 4096, namespace="ds-client-loopback", integrity_mode="standard"
+        )
+        a, b = self.req(0), self.req(1)
+        for peer in (p, d):
+            peer.transfer = PageTransfer(peer.store, read_policy=ReadPolicy("exact"))
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode="adopt")
+            peer.kv_layers[1] = peer.kv_layers[0] + 51
+            peer.index_layers[1] = peer.index_layers[0] + 33
+            peer.shards.update(("kv1", "index1"))
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        for tensor in d.index_layers.values():
+            tensor.fill_(216)
+        return p, d, a, b, channel
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_PD_PIPELINE="1",
+        HISPARSE_PD_LAYER_KEYS="2",
+        HISPARSE_PD_GRANT_KEYS="2",
+        HISPARSE_PD_INDEX_BATCH="4",
+        HISPARSE_PD_JOIN_READS="1",
+    )
+    def test_pd_pipeline_prepares_layers_during_indexer_and_drains_grants(self):
+        from onload_tests.r9_pull_loopback import direct_mock
+
+        for mode in ("staged", "required"):
+            with self.subTest(mode=mode), direct_mock():
+                self._check_pd_overlap(mode)
+
+    def _check_pd_overlap(self, mode):
+        self.setUp()
+        p, d, a, b, channel = self._pd_direct_peers(mode)
+        self.assertTrue(d.transfer.pd_pipeline)
+        kv = channel.kv
+        starts, foreground = Event(), Event()
+        grants = []
+        prepare = kv.prepare_direct_reads
+        gather = channel.tx.gather_scoped
+
+        def retain(keys, *args, **kwargs):
+            if len(kv.objects[keys[0]]) == 6:
+                grants.extend(kv.objects[k] for k in keys)
+                if len(grants) == 4:
+                    starts.set()
+                    self.assertTrue(foreground.wait(5))
+            return prepare(keys, *args, **kwargs)
+
+        def load_index(*args, **kwargs):
+            self.assertNotIn(1, d.requests)
+            self.assertTrue(starts.wait(5))
+            foreground.set()
+            return gather(*args, **kwargs)
+
+        with (
+            patch.object(kv, "prepare_direct_reads", side_effect=retain),
+            patch.object(channel.tx, "gather_scoped", side_effect=load_index),
+        ):
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        self.assertEqual(len(grants), 6)
+        self.assertEqual([x[0] for x in grants], [0, 6, 12, 51, 57, 63])
+        self.assertEqual(d.handoff.stats["pipeline_admissions"], 1)
+        self.assertEqual(d.handoff.stats["index_batches"], 2)
+        self.assertEqual(d.handoff.stats["index_entries"], 6)
+        self.assertEqual(d.transfer.stats()["pull_calls"], 4)
+        for i in (0, 1):
+            torch.testing.assert_close(d.index_layers[i][:2], p.index_layers[i][:2])
+            self.assertEqual(
+                d.index_layers[i][2].tolist(), [8 + i * 33, 216, 10 + i * 33, 216]
+            )
+            d._apply_plan([(1, 1, 8), (1, 4, 9)], i)
+            torch.testing.assert_close(d.kv_layers[i][8:10], p.kv_layers[i][[1, 4]])
+        d.release_request(b)
+        self.assertFalse(kv.imported or kv.regions or any(kv.refcounts.values()))
+        d.transfer.close_reads()
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_PD_PIPELINE="1",
+        HISPARSE_PD_LAYER_KEYS="2",
+        HISPARSE_PD_GRANT_KEYS="2",
+        HISPARSE_PD_INDEX_BATCH="2",
+        HISPARSE_PD_JOIN_READS="1",
+    )
+    def test_pd_pipeline_discards_incomplete_local_table_on_failure(self):
+        from onload_tests.r9_pull_loopback import direct_mock
+
+        for reason in ("budget", "index"):
+            with self.subTest(reason=reason), direct_mock(), ExitStack() as stack:
+                self.setUp()
+                p, d, a, b, channel = self._pd_direct_peers(
+                    "staged", entries=6 if reason == "budget" else 32
+                )
+                if reason == "index":
+                    stack.enter_context(
+                        patch.object(
+                            channel.tx,
+                            "gather_scoped",
+                            side_effect=ValueError("index failed"),
+                        )
+                    )
+                done, error = d.accept_pd_snapshot(b)
+                self.assertTrue(done)
+                self.assertTrue(error)
+                self.assertNotIn(1, d.requests)
+                self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+                kv = channel.kv
+                self.assertFalse(
+                    kv.imported or kv.regions or any(kv.refcounts.values())
+                )
+                d.transfer.close_reads()
+
+    @patch.dict(os.environ, HISPARSE_PD_PIPELINE="0", HISPARSE_PD_INDEX_BATCH="2")
+    def test_pd_serial_import_reuses_index_capacity_for_kv(self):
+        from onload_tests.r9_pull_loopback import direct_mock
+
+        with direct_mock():
+            p, d, a, b, channel = self._pd_direct_peers("staged", entries=6)
+            self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+            self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+            self.assertEqual(len(channel.kv.imported), 6)
+            self.assertEqual(d.handoff.stats["pipeline_admissions"], 0)
+            d.release_request(b)
+            self.assertFalse(channel.kv.regions or channel.kv.imported)
+            d.transfer.close_reads()
+
+    @patch.dict(os.environ, HISPARSE_WRITE_PIPELINE="2")
+    def test_pd_private_index_writes_are_drained_before_publication(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        for peer, req in ((p, a), (d, b)):
+            peer.transfer = PageTransfer(peer.store, profile=True)
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode="adopt")
+            req.skip_radix_cache_insert = True
+        self.addCleanup(p._write_pipeline.close)
+        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertEqual(p.transfer.stats()["write_pipeline_pages"], 6)
+        self.assertEqual(p.store.window_used, 0)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        torch.testing.assert_close(d.index_layers[0][:2], p.index_layers[0][:2])
+        d.release_request(b)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
     def test_pd_adopt_reference_table_and_first_append_avoid_kv_copy(self):
         p, d, a, b, claim = self.adopt_peers()
         self.assertEqual(claim.metadata["schema"], "sglang-dsa-adopt-v2")
@@ -1511,6 +1759,12 @@ class TestHostOnload(unittest.TestCase):
         self.assertGreaterEqual(d.transfer.stats()["seal_confirmed"], 2)
         self.assertFalse(any(client.refcounts.values()))
 
+    @patch.dict(
+        os.environ,
+        HISPARSE_PD_PIPELINE="0",
+        HISPARSE_PD_INDEX_BATCH="128",
+        HISPARSE_PD_GRANT_KEYS="128",
+    )
     def test_pd_client_read_prepares_once_and_releases_both_scopes(self):
         from hisparse_onload import ReadPolicy
         from onload_tests.r9_client_loopback import setup
@@ -1633,14 +1887,18 @@ class TestHostOnload(unittest.TestCase):
 
     def test_pd_adopt_uncertain_receipt_never_installs_to_reused_slot(self):
         p, d, a, b, claim = self.adopt_peers()
-        checked = d.store._checked_record
+        writer = d.store._writer
+        commit = writer.set_immutable
 
-        def lost(key, record):
-            checked(key, record)
-            if record.get("state") == "adopted":
+        def lost(key, record, **options):
+            commit(key, record, **options)
+            if (
+                ".handoff-end." in key
+                and json.loads(bytes(record)).get("state") == "adopted"
+            ):
                 raise OSError("lost reply from DS")
 
-        with patch.object(d.store, "_checked_record", side_effect=lost):
+        with patch.object(writer, "set_immutable", side_effect=lost):
             self.assertEqual(d.accept_pd_snapshot(b), (False, None))
         self.assertTrue(claim.adoption_pending)
         self.assertEqual(p.poll_pd_snapshot(a, False), "acked")

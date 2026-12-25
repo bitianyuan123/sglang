@@ -195,7 +195,8 @@ mode is bound to the bootstrap ticket. Configure both sides identically.
 2. D claims the ticket once, retains the public prefix as one group and
    validates every role and page. The decoder's own `req_to_token` maps
    indexer rows. The decoder imports indexes in bounded batches and drops
-   their temporary grants. It then binds public and private KV together.
+   their temporary grants. It binds public and private KV together and
+   can overlap that work with index import.
    With the direct client transport, size admission for all selected
    objects, page-aligned bytes and all configured ports. A failed admission
    must not publish a partial table.
@@ -232,6 +233,58 @@ with the matching SDK and the shared R9 checkout on `PYTHONPATH`. The
 one private page and a 22-row tail, then appends 128 times. The client
 test simulates two rails and both staged and direct destinations on CPU.
 These checks do not exercise a real model, URMA hardware or CUDA DMA.
+
+#### Reducing P/D admission overhead
+
+SGLang seals one private scope per request, including any private indexer
+pages. The decoder claims this scope once. Public manifests, dependency
+checks, index imports and device registrations still scale with the
+number of objects. A single request can require many bounded SDK calls.
+The local page table does not remove those admission costs.
+
+Use the following options with the matching shared onload package. Set
+them before creating the coordinator. Keep the same prompt, layout,
+resident history, placement and registration budget for each comparison.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `HISPARSE_PD_PUBLIC_BATCH` | `1` | In adopt mode P pins the verified prefix as a group. Use `0` for per-page retain and release. |
+| `HISPARSE_WRITE_PIPELINE` | `0` | P can also submit independent private indexer writes at depth `1`, `2` or `4`. Publication waits for all receipts. |
+| `HISPARSE_PD_INDEX_BATCH` | `128` | D imports 1–1024 indexer objects per batch, subject to the SDK window and staged buffer. |
+| `HISPARSE_PD_PIPELINE` | `0` | Set `1` for layered preauthorization in adopt mode with a preauthorized DataSystem client READ transport. |
+| `HISPARSE_PD_GRANT_KEYS` | Client batch size | Bounds each physical grant request to 1–1024 objects. |
+| `HISPARSE_PD_LAYER_KEYS` | Grant batch size | Bounds each preauthorization chunk to 1–65536 layer-ordered KV references. A chunk can span page or layer boundaries. |
+
+The grouped producer verifies the winning references before sealing the
+offer. New public pages require a fresh manifest lookup. If all pages
+already exist, P reuses its initial snapshot. This optimization leaves
+the original content comparison and first publication costs in place.
+
+With pipelining off, D releases the temporary indexer grants before
+preparing the main KV together. With it on, D prepares the first indexer
+batch and the first KV chunk synchronously, then overlaps later KV chunks
+with indexer work. The shared issuer permits one background admission job.
+When busy it can run synchronously. Device work stays in the foreground.
+The decoder validates all roles and waits for grants and ownership
+confirmation before activating any part of the table.
+
+Budget for **all** active main KV references plus the largest temporary
+indexer batch. Include per-port page alignment, live registrations from
+other requests and object limits. If these grants cannot coexist, disable
+pipelining and use a fresh ticket after draining the previous attempt.
+Reducing chunk size controls transient work. It does not cap the number
+of live history grants. An uncertain DMA completion keeps the source and
+destination quarantined.
+
+Compare `public_retain_groups`, `public_retain_pages`, `public_retain_ns`
+and `index_write_ns` on P. On D separate `public_resolve_ns`,
+`public_pin_ns`, `public_validation_ns`, `local_page_table_ns`,
+`index_prepare_ns`, `index_gather_ns`, `index_release_ns`,
+`pipeline_launch_ns` and `pipeline_wait_ns`. The last metric measures the
+remaining wait after index import. The totals include nested intervals.
+Use wall-clock admission time and the gap between the first and second
+generated tokens to judge overlap. If the router streams the first token
+from P, part of the admission cost falls after that token.
 
 #### DataSystem Indexer and CUDA Graph
 

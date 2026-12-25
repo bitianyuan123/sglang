@@ -542,7 +542,18 @@ class DataSystemCoordinator(HiSparseCoordinator):
     def _write_pipeline(self):
         return WritePipeline()
 
-    def _write_rows(self, state, start, rows, tensors, *, keys=(), logical_rows=(), decode=False):
+    def _write_rows(
+        self,
+        state,
+        start,
+        rows,
+        tensors,
+        *,
+        keys=(),
+        logical_rows=(),
+        decode=False,
+        pd_prefix=None,
+    ):
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
         length = len(rows)
@@ -551,7 +562,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
         state.drain_retired()
         changes = {}
         completed = []
-        if keys:
+        if pd_prefix is not None:
+            published = pd_prefix.snapshot
+        elif keys:
             lookup = PrefixLookup(self.store, keys[start // self.page_size :])
             published = lookup.manifests()
         consumed = 0
@@ -570,7 +583,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     tensors, pairs, logical_rows[consumed : consumed + count]
                 )
                 shards = self._publish_page(op_id, published[op_id], parts)
-                if shards is not None and state.owner is not None:
+                if shards is not None and pd_prefix is not None:
+                    pd_prefix.pages.append(shards)
+                elif shards is not None and state.owner is not None:
                     try:
                         hold = lookup.retain(op_id)
                     except KeyError:

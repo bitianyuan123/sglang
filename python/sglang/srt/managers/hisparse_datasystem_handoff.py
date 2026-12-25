@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 import time
 from collections import Counter
@@ -47,12 +48,25 @@ class _Receipt:
 
 @dataclass
 class _History:
-    reader: object
+    reader: object = None
     public: ExitStack = field(default_factory=ExitStack)
     index_release: object = None
     kv_release: object = None
     adopted: object = None
     pending: list = field(default_factory=list)
+
+    def _remember_refs(self, cause):
+        while cause is not None:
+            if hasattr(cause, "logical_ref"):
+                self.pending.append(cause.logical_ref)
+            cause = cause.__context__
+
+    def retain_public(self, snapshot, keys):
+        try:
+            return self.public.enter_context(snapshot.retain_group(keys))
+        except RuntimeError as error:
+            self._remember_refs(error)
+            raise
 
     def drop_index(self):
         if self.index_release is not None:
@@ -79,12 +93,25 @@ class _History:
         try:
             self.public.close()
         except RuntimeError as error:
-            cause = error
-            while cause is not None:
-                if hasattr(cause, "logical_ref"):
-                    self.pending.append(cause.logical_ref)
-                cause = cause.__context__
+            self._remember_refs(error)
             raise
+
+
+@dataclass
+class _ProducerPrefix:
+    snapshot: object
+    pages: list = field(default_factory=list)
+
+    def retain(self, state, store, keys):
+        if any(self.snapshot[key] is None for key in keys):
+            self.snapshot = store.resolve_snapshot(keys)
+        owner = _History()
+        state.holds.append(owner)
+        retained = owner.retain_public(self.snapshot, keys)
+        if any(
+            retained[key] != page for key, page in zip(keys, self.pages, strict=True)
+        ):
+            raise CommitConflict("DataSystem published prefix changed during handoff")
 
 
 class DataSystemPDHandoff:
@@ -94,6 +121,13 @@ class DataSystemPDHandoff:
         if mode not in ("copy", "adopt"):
             raise ValueError("invalid DataSystem handoff mode")
         self.adopt = mode == "adopt"
+        self.index_batch = int(os.getenv("HISPARSE_PD_INDEX_BATCH", "128"))
+        if not 1 <= self.index_batch <= 1024:
+            raise ValueError("HISPARSE_PD_INDEX_BATCH must be in [1, 1024]")
+        batching = os.getenv("HISPARSE_PD_PUBLIC_BATCH", "1")
+        if batching not in ("0", "1"):
+            raise ValueError("HISPARSE_PD_PUBLIC_BATCH must be 0 or 1")
+        self.batch_public = self.adopt and batching == "1"
         self.stats = Counter()
         if not isinstance(secret, str) or len(bytes.fromhex(secret)) != 32:
             raise ValueError("pd_handoff_secret must contain 32 hexadecimal bytes")
@@ -155,17 +189,13 @@ class DataSystemPDHandoff:
         result = {"length": length, "public": keys}
         if self.adopt:
             digest = hashlib.sha256()
+            encode = json.JSONEncoder(sort_keys=True, separators=(",", ":")).encode
+            roles = sorted(self.coord.shards)
             for page in public:
-                if set(page) != self.coord.shards:
+                if page.keys() != self.coord.shards:
                     raise ValueError("incomplete DataSystem public roles")
-                for role in sorted(page):
-                    digest.update(
-                        json.dumps(
-                            [role, page[role].to_dict()],
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ).encode()
-                    )
+                for role in roles:
+                    digest.update(encode([role, page[role].to_dict()]).encode())
             result.update(
                 schema="sglang-dsa-adopt-v2",
                 page_rows=self.coord.page_size,
@@ -199,6 +229,33 @@ class DataSystemPDHandoff:
             (Segment(0, key, key), Segment(c.page_size * key, scale, scale)),
         )
 
+    def _write_indexes(self, state, first, logical):
+        c = self.coord
+        layouts = {
+            layer: self._index_layout(tensor)
+            for layer, tensor in c.index_layers.items()
+        }
+
+        def entries():
+            for start in range(first, len(logical), c.page_size):
+                page = start // c.page_size
+                rows = logical[start : start + c.page_size]
+                pairs = list(zip(rows, range(len(rows))))
+                for layer, layout in layouts.items():
+                    name = f"{page}/index{layer}"
+                    args = (
+                        name,
+                        c.index_layers[layer],
+                        layout,
+                        layout,
+                        pairs,
+                        layout.page_bytes,
+                    )
+                    yield name, state.transfer, args, {}
+
+        size = max(layout.page_bytes for layout in layouts.values())
+        return c._write_pipeline.write_entries(state.transfer, entries(), size)
+
     def publish(self, req):
         c = self.coord
         ticket = self.ticket(req)
@@ -214,6 +271,11 @@ class DataSystemPDHandoff:
         keys = c._prefix_keys(req, length)
         state = c._new_state(req.rid, producer=True)
         try:
+            prefix = (
+                _ProducerPrefix(c.store.resolve_snapshot(keys))
+                if keys and self.batch_public
+                else None
+            )
             c._write_rows(
                 state,
                 0,
@@ -221,22 +283,29 @@ class DataSystemPDHandoff:
                 c.kv_layers,
                 keys=keys,
                 logical_rows=logical,
+                pd_prefix=prefix,
             )
-            shared = keys[: len(state.holds)]
+            public = prefix.pages if prefix is not None else state.holds
+            shared = keys[: len(public)]
+            if prefix is not None and shared:
+                begin = time.monotonic_ns()
+                prefix.retain(state, c.store, shared)
+                self.stats.update(
+                    public_retain_groups=1,
+                    public_retain_pages=len(shared),
+                    public_retain_ns=time.monotonic_ns() - begin,
+                )
             private = {}
-            for start in range(len(shared) * c.page_size, length, c.page_size):
+            first = len(shared) * c.page_size
+            for start in range(first, length, c.page_size):
                 page = start // c.page_size
                 for layer in c.kv_layers:
                     private[f"{page}/kv{layer}"] = state.pages[layer, page][1]
-                rows = logical[start : start + c.page_size]
-                pairs = list(zip(rows, range(len(rows))))
-                for layer, tensor in c.index_layers.items():
-                    layout = self._index_layout(tensor)
-                    name = f"{page}/index{layer}"
-                    private[name] = state.transfer.write(
-                        name, tensor, layout, layout, pairs, layout.page_bytes
-                    )
-            metadata = self._metadata(length, shared, state.holds)
+            if first < length and c.index_layers:
+                begin = time.monotonic_ns()
+                private.update(self._write_indexes(state, first, logical))
+                self.stats.update(index_write_ns=time.monotonic_ns() - begin)
+            metadata = self._metadata(length, shared, public)
         except DrainError:
             c._undrained_holds.append(state)
             raise
@@ -411,30 +480,39 @@ class DataSystemPDHandoff:
         history = state.pd_history = _History(reader)
         public = []
         if keys and self.adopt:
-            resolved = c.store.resolve_snapshot(keys)
-            retained = history.public.enter_context(resolved.retain_group(keys))
+            snapshot = c.store.resolve_snapshot(keys)
+            looked_up = time.monotonic_ns()
+            retained = history.retain_public(snapshot, keys)
             public = [retained[key] for key in keys]
+            self.stats.update(
+                public_resolve_ns=looked_up - started,
+                public_pin_ns=time.monotonic_ns() - looked_up,
+            )
         elif keys:
             public = c._retain_prefix(keys, history.public)
             if len(public) != len(keys):
                 raise KeyError("missing DataSystem snapshot dependency")
+        pinned = time.monotonic_ns()
         if claim.metadata != self._metadata(length, keys, public):
             raise ValueError("handoff layout or public manifest changed")
+        checked = time.monotonic_ns()
         pages = (length + c.page_size - 1) // c.page_size
+        pipeline = self.adopt and getattr(c.transfer, "pd_pipeline", False)
         sources, copies = [], []
-        copy_ns = 0
-        for page in range(pages):
-            start = page * c.page_size
-            shared = page < len(public)
-            transfer = c.transfer if shared else reader
-
-            for layer in c.kv_layers:
-                role = f"kv{layer}"
+        copy_ns = private_bytes = 0
+        for layer in c.kv_layers:
+            role = f"kv{layer}"
+            for page in range(pages):
+                start = page * c.page_size
+                shared = page < len(public)
+                transfer = c.transfer if shared else reader
                 ref = public[page][role] if shared else claim.shards[f"{page}/{role}"]
                 if ref.size != c.row_layout.page_bytes:
                     raise ValueError("incompatible DataSystem KV page")
                 if shared or self.adopt:
                     sources.append((transfer.store, ref))
+                    if not shared:
+                        private_bytes += ref.size
                     state.pages[layer, page] = transfer, ref
                     if start + c.page_size > length:
                         state.pd_tail[layer] = transfer, ref
@@ -448,25 +526,33 @@ class DataSystemPDHandoff:
                     self.stats.update(private_kv_copy_bytes=ref.size)
                     copy_ns += time.monotonic_ns() - begin
         resolved = time.monotonic_ns()
-        self._load_indexes(state, claim, public, logical)
+        pending = self._load_indexes(
+            state, claim, public, logical, sources if pipeline else None
+        )
         loaded = time.monotonic_ns()
-        history.kv_release = c.transfer.retain_scoped_reads(sources)
+        if pending is not None:
+            (history.kv_release,) = pending.finish()
+            self.stats.update(
+                pipeline_admissions=1, pipeline_wait_ns=time.monotonic_ns() - loaded
+            )
+        else:
+            history.kv_release = c.transfer.retain_scoped_reads(sources)
         if copies:
             state.transfer.prepare_reads(copies, origin="history")
         self.stats.update(
             public_pages=len(public),
             private_pages=pages - len(public),
-            private_kv_referenced_bytes=sum(
-                ref.size for scope, ref in sources if scope is claim.store
-            ),
+            private_kv_referenced_bytes=private_bytes,
             private_kv_copy_bytes=0,
             private_kv_copy_ns=copy_ns,
+            public_validation_ns=checked - pinned,
+            local_page_table_ns=resolved - checked - copy_ns,
             resolve_ns=resolved - started - copy_ns,
             index_import_ns=loaded - resolved,
             prepare_ns=time.monotonic_ns() - loaded,
         )
 
-    def _load_indexes(self, state, claim, public, logical):
+    def _load_indexes(self, state, claim, public, logical, pregrant):
         c, history = self.coord, state.pd_history
         staging = getattr(c.transfer.pull, "staging", None)
         budget = c.store.window_bytes
@@ -474,16 +560,36 @@ class DataSystemPDHandoff:
             budget = min(budget, staging.nbytes)
         pending = []
         used = 0
+        ticket = None
 
         def flush():
+            nonlocal ticket
+            started = time.monotonic_ns()
             history.index_release = c.transfer.retain_scoped_reads(
                 (tx.store, item[0]) for tx, _, item in pending
             )
+            admitted = time.monotonic_ns()
+            launch = admitted
+            if ticket is None and pregrant:
+                ticket = c.transfer.begin_read_groups([pregrant])
+                history.kv_release = ticket.close
+                launch = time.monotonic_ns()
+            if c.transfer.join_client_reads and len(c.index_layers) > 1:
+                pending.sort(key=lambda item: id(item[2][1]))
             gather_scoped(pending)
+            imported = time.monotonic_ns()
             history.drop_index()
-            self.stats.update(index_batches=1)
+            self.stats.update(
+                index_batches=1,
+                index_entries=len(pending),
+                index_prepare_ns=admitted - started,
+                pipeline_launch_ns=launch - admitted,
+                index_gather_ns=imported - launch,
+                index_release_ns=time.monotonic_ns() - imported,
+            )
             pending.clear()
 
+        layouts = {}
         for start in range(0, len(logical), c.page_size):
             page = start // c.page_size
             rows = logical[start : start + c.page_size]
@@ -492,25 +598,30 @@ class DataSystemPDHandoff:
                 items = c._index_reads(public[page], rows)
             else:
                 transfer = history.reader
-                items = self._private_indexes(claim, page, rows)
+                items = self._private_indexes(claim, page, rows, layouts)
             for item in items:
                 size = item[0].size
                 if size != item[2].page_bytes or size > budget:
                     raise ValueError(
                         "incompatible indexer page or insufficient read window"
                     )
-                if pending and (used + size > budget or len(pending) == 128):
+                if pending and (
+                    used + size > budget or len(pending) == self.index_batch
+                ):
                     flush()
                     used = 0
                 pending.append((transfer, state.request_id, item))
                 used += size
         if pending:
             flush()
+        return ticket
 
-    def _private_indexes(self, claim, page, rows):
+    def _private_indexes(self, claim, page, rows, layouts):
         pairs = list(enumerate(rows))
         for layer, tensor in self.coord.index_layers.items():
-            layout = self._index_layout(tensor)
+            if layer not in layouts:
+                layouts[layer] = self._index_layout(tensor)
+            layout = layouts[layer]
             yield claim.shards[f"{page}/index{layer}"], tensor, layout, layout, pairs
 
     def accept(self, req):
@@ -559,12 +670,8 @@ class DataSystemPDHandoff:
             ):
                 raise ValueError("incompatible DataSystem handoff metadata")
             private_start = len(keys) * c.page_size
-            expected = {
-                f"{start // c.page_size}/{role}"
-                for start in range(private_start, length, c.page_size)
-                for role in c.shards
-            }
-            if set(claim.shards) != expected:
+            private_pages = len(range(private_start, length, c.page_size))
+            if len(claim.shards) != private_pages * len(c.shards):
                 raise ValueError("incomplete DataSystem private snapshot")
             logical = c.req_to_token_pool.req_to_token[slot, :length].tolist()
             self._admit_history(state, claim, keys, length, logical)
