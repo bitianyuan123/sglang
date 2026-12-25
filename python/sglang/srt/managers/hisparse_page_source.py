@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cached_property
+from threading import local
 
+import numpy as np
 import torch
 from hisparse_onload import DrainError, PageTransfer
 from hisparse_onload.async_seal import DeferredSeals
-from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.batch_groups import SharedLayerBatch, gather_scoped
 from hisparse_onload.prefix_snapshot import PrefixLookup
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
@@ -97,9 +99,82 @@ class RequestPages:
             self.holds.pop()
 
 
-def export_miss_plan(sources, targets, counts, slots, columns, queue=None):
+class MissPlanSnapshot:
+    """Copy one bounded plan before selecting rows on the host."""
+
+    def __init__(self, profile):
+        self.limit = int(os.environ.get("HISPARSE_SGLANG_PLAN_BYTES", 128 << 10))
+        if self.limit < 0:
+            raise ValueError("HISPARSE_SGLANG_PLAN_BYTES must be nonnegative")
+        self.stats = Counter() if profile else None
+        self.scratch = local()
+
+    def read(self, sources, targets, counts, slots):
+        batch, width = sources.shape
+        if (
+            targets.shape != sources.shape
+            or slots.shape != (batch,)
+            or counts.shape != (batch,)
+        ):
+            raise ValueError("Inconsistent DataSystem miss plan")
+        size = batch * (12 * width + 4 + slots.element_size())
+        if (
+            size > self.limit
+            or sources.dtype != torch.int64
+            or targets.dtype != torch.int32
+            or counts.dtype != torch.int32
+            or slots.dtype not in (torch.int32, torch.int64)
+            or not slots.is_contiguous()
+            or sources.stride(-1) != 1
+        ):
+            if self.stats is not None:
+                self.stats["compact_plans"] += 1
+            return None
+        if sources.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("DataSystem miss export requires eager execution")
+        # Pack bytes without converting 64-bit token positions or request IDs.
+        packed = torch.cat(
+            (
+                sources.view(torch.int32).flatten(),
+                slots.view(torch.int32),
+                targets.flatten(),
+                counts,
+            )
+        )
+        if packed.is_cuda:
+            host = getattr(self.scratch, "host", None)
+            if host is None or host.numel() < packed.numel():
+                host = torch.empty_like(packed, device="cpu", pin_memory=True)
+                self.scratch.host = host
+            packed = host[: packed.numel()].copy_(packed)
+        if self.stats is not None:
+            self.stats["packed_plans"] += 1
+            self.stats["packed_input_bytes"] += size
+        words = packed.numpy()
+        lengths = words[-batch:]
+        used = int(lengths.max(initial=0))
+        if used > width or lengths.min(initial=0) < 0:
+            raise ValueError("Invalid DataSystem miss counts")
+        if not used:
+            return []
+        rows, cols = np.nonzero(np.arange(used) < lengths[:, None])
+        end = 2 * batch * width
+        start = end + batch * (slots.element_size() // 4)
+        src = words[:end].view(np.int64).reshape(batch, width)
+        ids = words[end:start].view(np.int64 if slots.element_size() == 8 else np.int32)
+        dst = words[start:-batch].reshape(batch, width)
+        return np.column_stack((ids[rows], src[rows, cols], dst[rows, cols])).tolist()
+
+
+def export_miss_plan(
+    sources, targets, counts, slots, columns, queue=None, *, snapshot=None
+):
     if queue is not None:
         return queue.export(sources, targets, counts, slots=slots)
+    if snapshot is not None:
+        plan = snapshot.read(sources, targets, counts, slots)
+        if plan is not None:
+            return plan
     valid = columns < counts[:, None]
     positions = slots[:, None].expand_as(sources)
     return torch.stack((positions, sources, targets), dim=-1)[valid].tolist()
@@ -109,12 +184,8 @@ class DataSystemPageSource:
     def __init__(self, transfer, row_layout, kv_layers):
         self.transfer = transfer
         self.store = transfer.store
-        self.batch_layers = (
-            os.getenv("HISPARSE_BATCH_SHARED_LAYERS") == "1"
-            and transfer.scoped_reads
-            and transfer.host_cache is None
-            and transfer.staged_cache is None
-        )
+        self.snapshot = MissPlanSnapshot(transfer.profile)
+        self.layer_batch = SharedLayerBatch(transfer, row_layout)
         self.kv_layers = kv_layers
         self.row_layout = row_layout
         self.page_size = row_layout.page_rows
@@ -279,6 +350,8 @@ class DataSystemPageSource:
         pipeline = vars(self).get("_write_pipeline")
         if pipeline is not None and pipeline.seals.depth:
             pipeline.seals.poll()
+        if not plan:
+            return
         groups = defaultdict(list)
         targets = {}
         layers = (layer, *followers)

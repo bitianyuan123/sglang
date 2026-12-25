@@ -751,6 +751,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 req_pool_indices,
                 self._plan_columns,
                 self.indexer_queue if self._use_indexer_queue else None,
+                snapshot=self._page_source.snapshot,
             )
         except DrainError:
             raise
@@ -758,7 +759,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
             raise DrainError("CUDA did not confirm the HiSparse miss plan") from exc
         try:
             followers = self._prefetch_groups.get(layer_id, ())
-            if followers and self._page_source.batch_layers:
+            if followers and (
+                not plan
+                or self._page_source.layer_batch.allows(len(plan), len(followers) + 1)
+            ):
                 self._page_source.gather(self.requests, plan, layer_id, followers)
             else:
                 self._apply_plan(plan, layer_id)
@@ -846,6 +850,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 logger.info("DataSystem HiSparse mappings %s", self.mapped_reader.stats())
             if self.indexer_queue is not None:
                 logger.info("DataSystem HiSparse exports %s", self.indexer_queue.counts)
+            elif "_page_source" in vars(self):
+                logger.info(
+                    "DataSystem HiSparse plans %s", self._page_source.snapshot.stats
+                )
         cache = getattr(self.transfer, "host_cache", None)
         if cache is not None:
             cache.close()

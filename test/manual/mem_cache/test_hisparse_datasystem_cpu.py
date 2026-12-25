@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from time import perf_counter_ns
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -109,6 +109,7 @@ class GrantEndpoint(NativeKVFixture):
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.read_threads = []
         self.grants = {}
         self.prepared = []
         self.committed = []
@@ -147,6 +148,7 @@ class GrantEndpoint(NativeKVFixture):
                 return b"".join(part.data for part in self[start : start + count])
 
         self.calls.append((mode, trusted, list(intervals)))
+        self.read_threads.append(get_ident())
         self.unbound.update(
             key
             for key, _, _ in intervals
@@ -250,6 +252,28 @@ class TestHostOnload(unittest.TestCase):
             apply.assert_called_once_with([(1, 4, 9), (1, 1, 10)], 0)
         self.assertEqual(c.indexer_queue.counts["miss_rows"], 2)
         self.assertEqual(c.kv_layers[0][9:11].tolist(), [[12, 13, 14], [3, 4, 5]])
+
+    def test_snapshot_and_compact_export_match_at_byte_limit(self):
+        c = self.c
+        src = torch.tensor([[2**40, 3], [9, 11], [8, 5]])
+        dst = torch.tensor([[5, 2], [7, 1], [6, 0]], dtype=torch.int32)
+        counts = torch.tensor([2, 0, 1], dtype=torch.int32)
+        for dtype in (torch.int32, torch.int64):
+            slots = torch.tensor(
+                [1 if dtype == torch.int32 else 2**34, 2, 0], dtype=dtype
+            )
+            size = sum(t.nbytes for t in (src, dst, counts, slots))
+            args = src, dst, counts, slots, c._plan_columns
+            expected = self.coord.export_miss_plan(*args)
+            snapshot = c._page_source.snapshot
+            for limit in (0, size - 1, size):
+                with self.subTest(dtype=dtype, limit=limit):
+                    snapshot.limit = limit
+                    self.assertEqual(
+                        self.coord.export_miss_plan(*args, snapshot=snapshot), expected
+                    )
+        with self.assertRaisesRegex(ValueError, "miss counts"):
+            snapshot.read(src, dst, counts + 1, slots)
 
     @patch.dict(os.environ, HISPARSE_INDEXER_QUEUE="0")
     def test_graph_config_accepts_only_explicit_local_mapping(self):
@@ -1303,8 +1327,25 @@ class TestHostOnload(unittest.TestCase):
         )
         self.assertTrue((c.req_device_buffer_tokens[0, 1, :4] == 17).all())
 
-    @patch.dict(os.environ, HISPARSE_BATCH_SHARED_LAYERS="1")
+    @patch.dict(
+        os.environ, HISPARSE_BATCH_SHARED_LAYERS="1", HISPARSE_SGLANG_PLAN_BYTES="128"
+    )
     def test_two_requests_and_shared_layers_use_one_read(self):
+        self._check_layer_batches(1)
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_BATCH_SHARED_LAYERS="auto",
+        HISPARSE_LAYER_BATCH_BYTES="6",
+        HISPARSE_SGLANG_PLAN_BYTES="128",
+    )
+    def test_auto_separates_large_group_then_combines_partial_miss(self):
+        self._check_layer_batches(2)
+        stats = self.c.transfer.stats()
+        self.assertEqual(stats["read_layer_auto_join"], 1)
+        self.assertEqual(stats["read_layer_auto_separate"], 1)
+
+    def _check_layer_batches(self, cold_calls):
         c = self.c
         endpoint = GrantEndpoint()
         c.store = self.sdk.HiSparseStore(
@@ -1320,22 +1361,42 @@ class TestHostOnload(unittest.TestCase):
             self.addCleanup(state.close)
             c._write_rows(state, 0, [2 * slot, 2 * slot + 1], c.kv_layers)
 
+        counts = iter(([1, 1], [0, 0], [0, 1]))
+
         def plan(slots, lengths, top, layer, *, record_plan):
             c._miss_src[:, 0] = top[:, 0]
             c._miss_dst[:, 0] = torch.tensor([9, 10])
-            c._miss_count.fill_(1)
+            c._miss_count.copy_(torch.tensor(next(counts)))
             return c._miss_dst
 
         inputs = torch.tensor([1, 0]), torch.tensor([2, 2]), torch.tensor([[1], [0]])
         with patch.object(CPUKernel, "_run_swap_in_kernel", side_effect=plan):
             c.swap_in_selected_pages(*inputs, 0)
             c.swap_in_selected_pages(*inputs, 1)
-            self.assertEqual(len(endpoint.calls), 1)
-            self.assertEqual(sum(n for _, _, n in endpoint.calls[0][2]), 12)
-            self.assertEqual(c.transfer.stats()["read_scoped_multi_target_chunks"], 1)
-            self.assertEqual(c.transfer.stats()["read_scoped_multi_targets"], 2)
+            self.assertEqual(len(endpoint.calls), cold_calls)
+            self.assertEqual(
+                sum(n for call in endpoint.calls for _, _, n in call[2]), 12
+            )
+            self.assertEqual(
+                c.transfer.stats().get("read_scoped_multi_targets", 0),
+                2 if cold_calls == 1 else 0,
+            )
             for kv in c.kv_layers.values():
                 torch.testing.assert_close(kv[9:11], kv[[3, 0]])
+            c.swap_in_selected_pages(*inputs, 0)
+            c.swap_in_selected_pages(*inputs, 1)
+            self.assertEqual(len(endpoint.calls), cold_calls)
+            slots, lengths, _ = inputs
+            for layer in (0, 1):
+                c.swap_in_selected_pages(
+                    slots, lengths, torch.tensor([[1], [1]]), layer
+                )
+            for kv in c.kv_layers.values():
+                torch.testing.assert_close(kv[9:11], kv[[3, 1]])
+            self.assertEqual(endpoint.read_threads, [get_ident()] * (cold_calls + 1))
+            self.assertEqual(sum(n for _, _, n in endpoint.calls[-1][2]), 6)
+            self.assertEqual(c._page_source.snapshot.stats["packed_plans"], 3)
+            self.assertEqual(c._page_source.snapshot.stats["packed_input_bytes"], 216)
             self.assertEqual(c.store.window_used, 0)
 
     def test_shared_layer_waits_for_whole_group(self):
