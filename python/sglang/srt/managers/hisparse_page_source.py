@@ -178,16 +178,25 @@ class MissPlanSnapshot:
         words = packed.numpy()
         lengths = words[-batch:]
         used = int(lengths.max(initial=0))
-        if used > width or lengths.min(initial=0) < 0:
+        shortest = int(lengths.min(initial=used))
+        if used > width or shortest < 0:
             raise ValueError("Invalid DataSystem miss counts")
         if not used:
             return []
-        rows, cols = np.nonzero(np.arange(used) < lengths[:, None])
         end = 2 * batch * width
         start = end + batch * (slots.element_size() // 4)
         src = words[:end].view(np.int64).reshape(batch, width)
         ids = words[end:start].view(np.int64 if slots.element_size() == 8 else np.int32)
         dst = words[start:-batch].reshape(batch, width)
+        if array_min and shortest == used and batch * used >= array_min:
+            result = np.empty((batch, used, 3), dtype=np.int64)
+            result[:, :, 0] = ids[:, None]
+            result[:, :, 1] = src[:, :used]
+            result[:, :, 2] = dst[:, :used]
+            if self.stats is not None:
+                self.stats["uniform_miss_plans"] += 1
+            return result.reshape(-1, 3)
+        rows, cols = np.nonzero(np.arange(used) < lengths[:, None])
         result = np.column_stack((ids[rows], src[rows, cols], dst[rows, cols]))
         if array_min and len(result) >= array_min:
             return result

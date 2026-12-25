@@ -45,7 +45,7 @@ def _resolve(
     previous = tl.atomic_xchg(owners + target, 1, good, sem="relaxed")
     error = tl.where((count < 0) | (count > K), 1, 0)
     error |= tl.where((actual < 0) | (actual > n // K), 2, 0)
-    error |= tl.where(active & ~good, 4, 0)
+    error |= tl.where(active, tl.where(good, 0, 4), 0)
     error |= tl.where(good & (previous != 0), 8, 0)
     tl.atomic_or(status + 0 * pos, error, error != 0, sem="relaxed")
     tl.store(addresses + pos, address, good)
@@ -69,15 +69,17 @@ def _gather(
     if (batch >= tl.load(real)) | (tl.load(status) != 0):
         return
     start = tl.program_id(0) * GROUP
-    end = tl.minimum(tl.load(counts + batch), start + GROUP)
-    for col in range(start, end):
-        pos = batch * K + col
-        target = tl.load(targets + pos).to(tl.int64)
-        address = tl.load(addresses + pos).to(tl.pointer_type(tl.uint8))
-        offset = tl.arange(0, TILE)
-        value = tl.load(address + offset, offset < WIDTH, 0)
-        tl.store(output + target * WIDTH + offset, value, offset < WIDTH)
-        tl.store(owners + target, 0)
+    count = tl.load(counts + batch)
+    for i in tl.static_range(GROUP):
+        col = start + i
+        if col < count:
+            pos = batch * K + col
+            target = tl.load(targets + pos).to(tl.int64)
+            address = tl.load(addresses + pos).to(tl.pointer_type(tl.uint8))
+            offset = tl.arange(0, TILE)
+            value = tl.load(address + offset, offset < WIDTH, 0)
+            tl.store(output + target * WIDTH + offset, value, offset < WIDTH)
+            tl.store(owners + target, 0)
 
 
 def gather(reader, layer, slots, real, counts, sources, targets):

@@ -19,10 +19,12 @@ from uuid import uuid4
 import numpy as np
 import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
+from hisparse_onload.ops import Completion
 from hisparse_onload.testing import (
     Buffer,
     ConfirmedKVFixture,
     NativeKVFixture,
+    fail_native_rows,
     load_test_sdk,
 )
 
@@ -310,6 +312,23 @@ class TestHostOnload(unittest.TestCase):
                     )
         with self.assertRaisesRegex(ValueError, "miss counts"):
             snapshot.read(src, dst, counts + 1, slots)
+
+    def test_uniform_native_plan_preserves_slot_ids_and_owns_rows(self):
+        c = self.c
+        c.transfer = PageTransfer(c.store, profile=True)
+        src = torch.tensor([[2**36, 3, -1], [7, 8, -1]])
+        dst = torch.tensor([[9, 10, -1], [11, 12, -1]], dtype=torch.int32)
+        counts = torch.tensor([2, 2], dtype=torch.int32)
+        slots = torch.tensor([2**34, 1])
+        expected = self.coord.export_miss_plan(src, dst, counts, slots, torch.arange(3))
+        snapshot = c._page_source.snapshot
+        rows = snapshot.read(src, dst, counts, slots, array_min=4)
+        src.fill_(-1)
+        self.assertEqual(snapshot.read(src, dst, counts * 0, slots, array_min=4), [])
+        self.assertEqual(rows.dtype, np.int64)
+        self.assertTrue(rows.flags.c_contiguous)
+        self.assertEqual(rows.tolist(), expected)
+        self.assertEqual(snapshot.stats["uniform_miss_plans"], 1)
 
     @patch.dict(os.environ, HISPARSE_INDEXER_QUEUE="0")
     def test_graph_config_accepts_only_explicit_local_mapping(self):
@@ -1312,6 +1331,7 @@ class TestHostOnload(unittest.TestCase):
         for slot, rid in enumerate(("alpha", "beta")):
             req = self.req(slot)
             req.rid = rid
+            c.kv_layers[0][4].fill_(200 + slot)
             c.admit_request_into_staging(req)
             self.addCleanup(c.release_request, req)
 
@@ -1329,6 +1349,11 @@ class TestHostOnload(unittest.TestCase):
         with (
             patch.object(CPUKernel, "_run_swap_in_kernel", side_effect=plan),
             patch.object(
+                self.client,
+                "get_read_only_buffers",
+                wraps=self.client.get_read_only_buffers,
+            ) as reads,
+            patch.object(
                 PageTransfer, "gather", autospec=True, side_effect=PageTransfer.gather
             ) as gather,
         ):
@@ -1337,11 +1362,18 @@ class TestHostOnload(unittest.TestCase):
                 ([1, 0], ["beta", "alpha"]),
             ):
                 gather.reset_mock()
+                reads.reset_mock()
                 c.kv_layers[0][9:13].fill_(255)
                 result = c.swap_in_selected_pages(
                     torch.tensor(slots), torch.tensor([5, 5]), selected, 0
                 )
+                for row, slot in enumerate(slots):
+                    expected[row, 1].fill_(200 + slot)
                 torch.testing.assert_close(c.kv_layers[0][result.long()], expected)
+                if c.transfer.scoped_reads:
+                    self.assertEqual(reads.call_count, 1)
+                    self.assertEqual(c.store.window_used, 0)
+                    continue
                 self.assertEqual(
                     [
                         (call.kwargs["request_id"], call.args[0] is c.transfer)
@@ -1353,8 +1385,14 @@ class TestHostOnload(unittest.TestCase):
     def test_planned_failure_invalidates_residency(self):
         c = self.c
         c.admit_request_into_staging(self.req(0))
-        c.transfer.gather_batch = Mock(side_effect=ValueError("truncated read"))
-        with self.assertRaisesRegex(ValueError, "truncated"):
+        with (
+            patch.object(
+                self.client,
+                "get_read_only_buffers",
+                side_effect=ValueError("truncated read"),
+            ),
+            self.assertRaisesRegex(ValueError, "truncated"),
+        ):
             c.swap_in_selected_pages(
                 torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
             )
@@ -1362,6 +1400,53 @@ class TestHostOnload(unittest.TestCase):
             c.req_device_buffer_tokens[0, 0, :4].tolist(), [-1, -1, 17, 17]
         )
         self.assertTrue((c.req_device_buffer_tokens[0, 1, :4] == 17).all())
+        self.assertEqual(c.store.window_used, 0)
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_SCOPED_READS="1",
+        HISPARSE_NATIVE_ROWS="required",
+        HISPARSE_NATIVE_ROWS_MIN="1",
+        HISPARSE_BATCH_SHARED_LAYERS="1",
+    )
+    def test_failed_native_read_blocks_attention_and_shared_follower(self):
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                self.setUp()
+                c = self.c
+                os.environ["HISPARSE_NATIVE_INDEX"] = "required" if indexed else "0"
+                endpoint = GrantEndpoint()
+                backend = fail_native_rows(endpoint, [(0, 0, 3, 1)], 12)
+                c.store = self.sdk.HiSparseStore(
+                    endpoint, 4096, native_read_mode="worker", integrity_mode="standard"
+                )
+                c.transfer = PageTransfer(c.store, profile=True)
+                c.kv_layers[1] = c.kv_layers[0].clone() + 100
+                c._prefetch_groups = {0: [1]}
+                c._is_shared_index_layer = [False, True]
+                state = c.requests[0] = c._new_state("failure")
+                self.addCleanup(state.close)
+                c._write_rows(state, 0, [0, 1], c.kv_layers)
+                inputs = torch.tensor([0]), torch.tensor([2]), torch.tensor([[0, 1]])
+                before = [kv.clone() for kv in c.kv_layers.values()]
+                route = "indexed" if indexed else "native"
+                with self.assertRaisesRegex(TimeoutError, route + " READ timed out"):
+                    c.swap_in_selected_pages(*inputs, 0)
+                with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
+                    c.swap_in_selected_pages(*inputs, 1)
+                self.assertEqual(
+                    c.req_device_buffer_tokens[0, 0, :2].tolist(), [-1, -1]
+                )
+                for layer, old in enumerate(before):
+                    torch.testing.assert_close(c.kv_layers[layer], old)
+                self.assertEqual(c.store.window_used, 0)
+                self.assertFalse(endpoint.calls)
+                self.assertEqual(backend.ReadIndexedRows.call_count, int(indexed))
+                self.assertEqual(
+                    backend.PlanIndexedRows.return_value.release.call_count,
+                    int(indexed),
+                )
+                self.assertEqual(endpoint.native_read_rows.call_count, int(not indexed))
 
     @patch.dict(
         os.environ, HISPARSE_BATCH_SHARED_LAYERS="1", HISPARSE_SGLANG_PLAN_BYTES="128"
@@ -1472,6 +1557,7 @@ class TestHostOnload(unittest.TestCase):
             [[0, 1], [0, 1]],
         )
 
+    @patch.dict(os.environ, HISPARSE_SCOPED_READS="1")
     def _check_layer_batches(self, cold_calls, probe=None, *, indexed=False):
         c = self.c
         endpoint = GrantEndpoint()
@@ -1548,8 +1634,12 @@ class TestHostOnload(unittest.TestCase):
         self.assertTrue(
             torch.equal(c.kv_layers[1][dst[0].long()], c.kv_layers[1][[0, 2]])
         )
-        c.transfer.gather_batch = Mock(side_effect=ValueError("bad data"))
-        with self.assertRaises(ValueError):
+        with (
+            patch.object(
+                self.client, "get_read_only_buffers", side_effect=ValueError("bad data")
+            ),
+            self.assertRaisesRegex(ValueError, "bad data"),
+        ):
             c.swap_in_selected_pages(*inputs, 0)
         with self.assertRaisesRegex(RuntimeError, "anchor did not complete"):
             c.swap_in_selected_pages(*inputs, 1)
@@ -1569,9 +1659,13 @@ class TestHostOnload(unittest.TestCase):
         c = self.c
         req = self.req(0)
         c.admit_request_into_staging(req)
-        c.transfer.gather_batch = Mock(side_effect=DrainError("no acknowledgement"))
         inputs = torch.tensor([0]), torch.tensor([5]), torch.tensor([[2, 1]]), 0
-        with self.assertRaises(DrainError):
+        with (
+            patch.object(
+                Completion, "wait", side_effect=DrainError("no acknowledgement")
+            ),
+            self.assertRaisesRegex(DrainError, "no acknowledgement"),
+        ):
             c.swap_in_selected_pages(*inputs)
         with self.assertRaisesRegex(RuntimeError, "restart this worker"):
             c.release_request(req)
@@ -1599,10 +1693,12 @@ class TestHostOnload(unittest.TestCase):
         c = self.c
         a = self.req(0)
         c.admit_request_into_staging(a)
-        c.transfer.gather_batch = Mock(
-            side_effect=DrainError("no device acknowledgement")
-        )
-        with self.assertRaises(DrainError):
+        with (
+            patch.object(
+                Completion, "wait", side_effect=DrainError("no device acknowledgement")
+            ),
+            self.assertRaisesRegex(DrainError, "no device acknowledgement"),
+        ):
             c.restore_prefill_prefixes(SimpleNamespace(reqs=[self.req(1)]))
         c.token_to_kv_pool_allocator.free.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "restart this worker"):
@@ -1655,7 +1751,9 @@ class TestHostOnload(unittest.TestCase):
         d._write_rows(state, 5, [0], d.kv_layers, decode=True)
         self.assertFalse(current)
         self.assertFalse(state.row_indexes)
+        d.transfer.try_native_rows = Mock(return_value=False)
         d._apply_plan(np.array([[1, 5, 8]], dtype=np.int64), 0)
+        self.assertNotIn("indexes", d.transfer.try_native_rows.call_args.kwargs)
         torch.testing.assert_close(d.kv_layers[0][8], d.kv_layers[0][0])
         d.release_request(b)
 
