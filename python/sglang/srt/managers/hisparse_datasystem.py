@@ -543,6 +543,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
             )
             if self.mapped_reader is not None:
                 self.mapped_reader.admit(slot, state, rows, tensors)
+            self._page_source.prepare_indexes(state)
         except DrainError:
             self._undrained_holds.append(state)
             raise

@@ -164,6 +164,29 @@ class GrantEndpoint(NativeKVFixture):
         return {}
 
 
+class RowTableFixture(dict):
+    updates = 0
+    reject = False
+
+    def set(self, page, transfer, ref, valid):
+        if self.reject:
+            raise RuntimeError("local index unavailable")
+        self[page] = transfer, ref, valid
+        self.updates += 1
+
+
+def index_fixture(transfer):
+    transfer.native_rows = transfer.native_index = True
+    transfer.native_rows_min = 1
+    transfer.new_row_index = lambda layout: RowTableFixture()
+
+
+def fixture_transfer(store):
+    # Live tests replace this in-memory transport before opening the P/D session.
+    with patch.dict(os.environ, HISPARSE_NATIVE_ROWS="0", HISPARSE_NATIVE_INDEX="0"):
+        return PageTransfer(store)
+
+
 class TestHostOnload(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -185,7 +208,7 @@ class TestHostOnload(unittest.TestCase):
         c._plan_columns = torch.arange(c.top_k)
         c.item_size_bytes = 3
         c.compatibility_id = "weights_and_attention_v1"
-        c.transfer = PageTransfer(store)
+        c.transfer = fixture_transfer(store)
         c.row_layout = RowLayout.linear(c.page_size, c.item_size_bytes)
         c.kv_layers = {0: torch.arange(48, dtype=torch.uint8).reshape(16, 3)}
         c.index_layers = {0: torch.arange(32, dtype=torch.uint8).reshape(8, 4)}
@@ -1412,7 +1435,44 @@ class TestHostOnload(unittest.TestCase):
         self._check_layer_batches(1, decline)
         self.assertEqual(plans, [[[1, 1, 9], [0, 0, 10]], [[0, 1, 10]]])
 
-    def _check_layer_batches(self, cold_calls, probe=None):
+    @patch.dict(
+        os.environ, HISPARSE_BATCH_SHARED_LAYERS="1", HISPARSE_SGLANG_PLAN_BYTES="128"
+    )
+    def test_native_index_selects_only_missed_requests_for_each_layer(self):
+        seen = []
+
+        def decline(rows, targets, lookup, stream, *, layout, indexes):
+            seen.append([sorted(layer) for layer in indexes])
+            for layer, table in enumerate(indexes):
+                for slot, index in table.items():
+                    self.assertEqual(index.updates, 1)
+                    self.assertEqual(
+                        index[0][:2], self.c.requests[slot].pages[layer, 0]
+                    )
+                    self.assertEqual(index[0][2], 3)
+            return False
+
+        self._check_layer_batches(1, decline, indexed=True)
+        self.assertEqual(seen, [[[0, 1], [0, 1]], [[0], [0]]])
+
+        looked_up = []
+
+        class Requests(dict):
+            def __getitem__(self, slot):
+                looked_up.append(slot)
+                return super().__getitem__(slot)
+
+        c = self.c
+        submit = c.transfer.try_native_rows = Mock(return_value=True)
+        plan = np.array([[1, 0, 6], [0, 0, 7], [1, 1, 8], [0, 1, 9]], dtype=np.int64)
+        c._page_source.gather(Requests(c.requests), plan, 0, (1,))
+        self.assertCountEqual(looked_up, [0, 1])
+        self.assertEqual(
+            [sorted(layer) for layer in submit.call_args.kwargs["indexes"]],
+            [[0, 1], [0, 1]],
+        )
+
+    def _check_layer_batches(self, cold_calls, probe=None, *, indexed=False):
         c = self.c
         endpoint = GrantEndpoint()
         c.store = self.sdk.HiSparseStore(
@@ -1423,6 +1483,8 @@ class TestHostOnload(unittest.TestCase):
             c.transfer.native_rows = True
             c.transfer.native_rows_min = 1
             c.transfer.try_native_rows = probe
+        if indexed:
+            index_fixture(c.transfer)
         c.kv_layers[1] = c.kv_layers[0].clone() + 100
         c._prefetch_groups = {0: [1]}
         c._is_shared_index_layer = [False, True]
@@ -1552,7 +1614,7 @@ class TestHostOnload(unittest.TestCase):
         self.setUp()
         dest = self.c
         dest.store = self.sdk.HiSparseStore(client, 128)
-        dest.transfer = PageTransfer(dest.store)
+        dest.transfer = fixture_transfer(dest.store)
         for peer in (source, dest):
             peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode=mode)
             peer.mem_pool_device.index_key_bytes_per_token = 1
@@ -1565,6 +1627,37 @@ class TestHostOnload(unittest.TestCase):
         ):
             self.skipTest("set HS_NATIVE_SDK to the matching DataSystem checkout")
         return self.handoff_peers("adopt")
+
+    def test_pd_index_tracks_cow_then_retires_before_slot_reuse(self):
+        p, d = self.adopted_peers()
+        index_fixture(d.transfer)
+        a, b = self.req(0), self.req(1)
+        d.prepare_pd_receive(b, 5, allow_prefix=True)
+        self.assertIsNone(p.publish_pd_snapshot(a))
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        state = d.requests[1]
+        table = state.row_indexes[0]
+        self.assertEqual({i: item[2] for i, item in table.items()}, {0: 3, 1: 3, 2: 1})
+        self.assertEqual(table.updates, 3)
+        self.assertIs(table[2][0], state.inherited)
+        d._write_rows(state, 5, [0], d.kv_layers, decode=True)
+        self.assertEqual(table.updates, 4)
+        self.assertEqual(table[2], (*state.pages[0, 2], 3))
+        self.assertIs(table[2][0], state.transfer)
+        d.release_request(b)
+        self.assertFalse(table)
+        d.admit_request_into_staging(b)
+        state = d.requests[1]
+        current = state.row_indexes[0]
+        self.assertIsNot(current, table)
+        current.reject = True
+        d._write_rows(state, 5, [0], d.kv_layers, decode=True)
+        self.assertFalse(current)
+        self.assertFalse(state.row_indexes)
+        d._apply_plan(np.array([[1, 5, 8]], dtype=np.int64), 0)
+        torch.testing.assert_close(d.kv_layers[0][8], d.kv_layers[0][0])
+        d.release_request(b)
 
     def test_pd_adopt_mixed_history_with_cow_and_local_replica(self):
         p, d = self.adopted_peers()
@@ -2068,13 +2161,20 @@ class TestHostOnload(unittest.TestCase):
             plan = [(1, old, 1), (1, latest, 2)]
             if i:
                 plan.append((1, 0, 3))
-            d._apply_plan(plan, 0)
+            d._apply_plan(np.asarray(plan, dtype=np.int64), 0)
             if i:
                 self.assertTrue(torch.equal(d.kv_layers[0][3], p.kv_layers[0][0]))
             self.assertTrue(torch.equal(d.kv_layers[0][1], p.kv_layers[0][old]))
             self.assertTrue(torch.equal(d.kv_layers[0][2], d.kv_layers[0][0]))
         after = d.store.native_read_stats()
         d.release_request(b)
+        if os.getenv("HISPARSE_NATIVE_INDEX") == "required":
+            stats = d.store.profile_snapshot()
+            self.assertEqual(stats.get("read_index_batches", 0), steps)
+            self.assertFalse(stats.get("read_index_declines", 0))
+            if d.transfer.merge_tails:
+                remote_rows = steps + (steps - 1) + steps // rows
+                self.assertEqual(stats["read_index_bytes"], remote_rows * 584)
         if config:
             store = d.store
             released = store.native_read_stats()

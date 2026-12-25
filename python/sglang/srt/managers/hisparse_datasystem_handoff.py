@@ -417,6 +417,7 @@ class DataSystemPDHandoff:
         if not self._finish(receipt):
             return False, None
         if receipt.error is None:
+            self.coord._page_source.prepare_indexes(receipt.state)
             self.coord.requests[slot] = receipt.state
         elif receipt.state is not None:
             receipt.state.close()

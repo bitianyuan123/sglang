@@ -36,6 +36,29 @@ class RequestPages:
     retired: list = field(default_factory=list)
     seals: DeferredSeals | None = None
     extent_pages: int = 1
+    row_indexes: dict | None = None
+
+    def clear_indexes(self):
+        tables, self.row_indexes = self.row_indexes, {}
+        for table in (tables or {}).values():
+            try:
+                table.clear()
+            except Exception as exc:
+                logger.warning(
+                    "DataSystem row index cleanup failed: %s", type(exc).__name__
+                )
+
+    def index_pages(self, keys, page_size):
+        if not self.row_indexes:
+            return
+        try:
+            for layer, page in keys:
+                transfer, ref = self.pages[layer, page]
+                valid = min(page_size, self.length - page * page_size)
+                self.row_indexes[layer].set(page, transfer, ref, (1 << valid) - 1)
+        except Exception as exc:
+            self.clear_indexes()
+            logger.warning("DataSystem row index update failed: %s", type(exc).__name__)
 
     def extent_count(self, layout, remaining):
         page_bytes = layout.page_bytes
@@ -76,6 +99,8 @@ class RequestPages:
 
     def release_drained(self):
         self.seals = None
+        if self.row_indexes:
+            self.clear_indexes()
         if self.inherited is not None:
             self.inherited.discard_host_cache()
             self.inherited.store.close()
@@ -201,6 +226,11 @@ class DataSystemPageSource:
             and not getattr(transfer, "request_affinity", False)
             and callable(getattr(transfer, "try_native_rows", None))
             else 0
+        )
+        self.native_index = (
+            bool(self.native_rows_min)
+            and getattr(transfer, "native_index", False) is True
+            and callable(getattr(transfer, "new_row_index", None))
         )
         self.kv_layers = kv_layers
         self.row_layout = row_layout
@@ -339,11 +369,17 @@ class DataSystemPageSource:
                 state.retired.append(previous)
         state.pages.update(changes)
         state.length += length
+        if state.row_indexes:
+            state.index_pages(changes, self.page_size)
         for key, tail, seal_id in completed:
             state.seals = self._write_pipeline.seals
 
-            def install(ref, key=key):
+            def install(ref, key=key, tail=tail):
+                if state.pages.get(key, (None, None))[1] is not tail:
+                    return
                 state.pages[key] = state.transfer, ref
+                if state.row_indexes:
+                    state.index_pages((key,), self.page_size)
 
             state.seals.submit(tail, seal_id, install)
         if state.retired:
@@ -362,6 +398,37 @@ class DataSystemPageSource:
             owner.close()
             raise
 
+    def prepare_indexes(self, state):
+        if not self.native_index or state.row_indexes is not None:
+            return
+        state.row_indexes = {}
+        try:
+            for layer in self.kv_layers:
+                table = self.transfer.new_row_index(self.row_layout)
+                if table is None:
+                    state.clear_indexes()
+                    return
+                state.row_indexes[layer] = table
+        except Exception as exc:
+            state.clear_indexes()
+            logger.warning("DataSystem row index unavailable: %s", type(exc).__name__)
+            return
+        state.index_pages(state.pages, self.page_size)
+
+    def _selected_indexes(self, requests, plan, layers):
+        selected = {}
+        for slot in np.unique(plan[:, 0]).tolist():
+            state = requests[slot]
+            if state.row_indexes is None:
+                self.prepare_indexes(state)
+            if not state.row_indexes:
+                return None
+            selected[slot] = state.row_indexes
+        return [
+            {slot: tables[layer] for slot, tables in selected.items()}
+            for layer in layers
+        ]
+
     def _try_native_rows(self, requests, plan, layers):
         def lookup(index, slot, page, mask, highest):
             state = requests[slot]
@@ -378,8 +445,13 @@ class DataSystemPageSource:
             ):
                 return False
             targets.append((tensor.view(-1).view(torch.uint8), self.row_layout))
+        options = {}
+        if self.native_index:
+            indexes = self._selected_indexes(requests, plan, layers)
+            if indexes is not None:
+                options["indexes"] = indexes
         return self.transfer.try_native_rows(
-            plan, targets, lookup, None, layout=self.row_layout
+            plan, targets, lookup, None, layout=self.row_layout, **options
         )
 
     def gather(self, requests, plan, layer, followers=()):
