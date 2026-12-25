@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import numpy as np
 import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
 from hisparse_onload.testing import (
@@ -271,6 +272,18 @@ class TestHostOnload(unittest.TestCase):
                     snapshot.limit = limit
                     self.assertEqual(
                         self.coord.export_miss_plan(*args, snapshot=snapshot), expected
+                    )
+                    native = self.coord.export_miss_plan(
+                        *args, snapshot=snapshot, array_min=3
+                    )
+                    self.assertEqual(native.dtype, np.int64)
+                    self.assertTrue(native.flags.c_contiguous)
+                    self.assertEqual(native.tolist(), expected)
+                    self.assertEqual(
+                        self.coord.export_miss_plan(
+                            *args, snapshot=snapshot, array_min=4
+                        ),
+                        expected,
                     )
         with self.assertRaisesRegex(ValueError, "miss counts"):
             snapshot.read(src, dst, counts + 1, slots)
@@ -1333,6 +1346,40 @@ class TestHostOnload(unittest.TestCase):
     def test_two_requests_and_shared_layers_use_one_read(self):
         self._check_layer_batches(1)
 
+    @patch.dict(os.environ, HISPARSE_SGLANG_PLAN_BYTES="0")
+    def test_native_rows_check_committed_length_before_publication(self):
+        c = self.c
+        c.transfer.native_rows = True
+        c.transfer.native_rows_min = 2
+
+        def submit(rows, targets, lookup, stream, *, layout):
+            self.assertEqual(rows.dtype, np.int64)
+            self.assertTrue(rows.flags.c_contiguous)
+            self.assertEqual(len(targets), 1)
+            raw, dst_layout = targets[0]
+            self.assertEqual(layout, dst_layout)
+            slot, first, target = rows[0].tolist()
+            self.assertEqual((slot, target), (0, 9))
+            page, offset = divmod(first, layout.page_rows)
+            self.assertEqual(rows[1].tolist(), [0, first + 1, 10])
+            tx, ref = lookup(0, slot, page, 3, offset + 1)
+            self.assertEqual((tx, ref), c.requests[slot].pages[0, page])
+            raw.view(-1, 3)[9:11].copy_(c.kv_layers[0][first : first + 2])
+            return True
+
+        c.transfer.try_native_rows = submit
+        req = self.req(0)
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        args = torch.tensor([0]), torch.tensor([5])
+        c.swap_in_selected_pages(*args, torch.tensor([[2, 3]]), 0)
+        torch.testing.assert_close(c.kv_layers[0][9:11], c.kv_layers[0][2:4])
+        before = c.kv_layers[0].clone()
+        with self.assertRaisesRegex(ValueError, "committed request rows"):
+            c.swap_in_selected_pages(*args, torch.tensor([[4, 5]]), 0)
+        torch.testing.assert_close(c.kv_layers[0], before)
+        self.assertEqual(c.req_device_buffer_tokens[0, 0, :2].tolist(), [-1, -1])
+
     @patch.dict(
         os.environ,
         HISPARSE_BATCH_SHARED_LAYERS="auto",
@@ -1345,13 +1392,37 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(stats["read_layer_auto_join"], 1)
         self.assertEqual(stats["read_layer_auto_separate"], 1)
 
-    def _check_layer_batches(self, cold_calls):
+    @patch.dict(
+        os.environ, HISPARSE_BATCH_SHARED_LAYERS="1", HISPARSE_SGLANG_PLAN_BYTES="128"
+    )
+    def test_shared_native_rows_preserve_request_slots_on_decline(self):
+        plans = []
+
+        def decline(rows, targets, lookup, stream, *, layout):
+            self.assertEqual(len(targets), 2)
+            plans.append(rows.tolist())
+            for slot, source, _ in rows.tolist():
+                for layer in range(2):
+                    self.assertEqual(
+                        lookup(layer, slot, 0, 1 << source, source),
+                        self.c.requests[slot].pages[layer, 0],
+                    )
+            return False
+
+        self._check_layer_batches(1, decline)
+        self.assertEqual(plans, [[[1, 1, 9], [0, 0, 10]], [[0, 1, 10]]])
+
+    def _check_layer_batches(self, cold_calls, probe=None):
         c = self.c
         endpoint = GrantEndpoint()
         c.store = self.sdk.HiSparseStore(
             endpoint, 4096, native_read_mode="worker", integrity_mode="standard"
         )
         c.transfer = PageTransfer(c.store, profile=True)
+        if probe is not None:
+            c.transfer.native_rows = True
+            c.transfer.native_rows_min = 1
+            c.transfer.try_native_rows = probe
         c.kv_layers[1] = c.kv_layers[0].clone() + 100
         c._prefetch_groups = {0: [1]}
         c._is_shared_index_layer = [False, True]

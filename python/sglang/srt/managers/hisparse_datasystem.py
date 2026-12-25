@@ -752,6 +752,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 self._plan_columns,
                 self.indexer_queue if self._use_indexer_queue else None,
                 snapshot=self._page_source.snapshot,
+                array_min=self._page_source.native_rows_min,
             )
         except DrainError:
             raise
@@ -760,7 +761,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         try:
             followers = self._prefetch_groups.get(layer_id, ())
             if followers and (
-                not plan
+                len(plan) == 0
                 or self._page_source.layer_batch.allows(len(plan), len(followers) + 1)
             ):
                 self._page_source.gather(self.requests, plan, layer_id, followers)
@@ -773,7 +774,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
         except Exception:
             evicted = defaultdict(list)
             for slot, source, _ in plan:
-                evicted[slot].append(source)
+                evicted[int(slot)].append(int(source))
             for slot, sources in evicted.items():
                 identities = self.req_device_buffer_tokens[
                     layer_id, slot, : self.device_buffer_size

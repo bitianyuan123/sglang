@@ -109,7 +109,7 @@ class MissPlanSnapshot:
         self.stats = Counter() if profile else None
         self.scratch = local()
 
-    def read(self, sources, targets, counts, slots):
+    def read(self, sources, targets, counts, slots, *, array_min=0):
         batch, width = sources.shape
         if (
             targets.shape != sources.shape
@@ -163,21 +163,30 @@ class MissPlanSnapshot:
         src = words[:end].view(np.int64).reshape(batch, width)
         ids = words[end:start].view(np.int64 if slots.element_size() == 8 else np.int32)
         dst = words[start:-batch].reshape(batch, width)
-        return np.column_stack((ids[rows], src[rows, cols], dst[rows, cols])).tolist()
+        result = np.column_stack((ids[rows], src[rows, cols], dst[rows, cols]))
+        if array_min and len(result) >= array_min:
+            return result
+        return result.tolist()
 
 
 def export_miss_plan(
-    sources, targets, counts, slots, columns, queue=None, *, snapshot=None
+    sources, targets, counts, slots, columns, queue=None, *, snapshot=None, array_min=0
 ):
     if queue is not None:
-        return queue.export(sources, targets, counts, slots=slots)
+        plan = queue.export(sources, targets, counts, slots=slots)
+        if array_min and len(plan) >= array_min:
+            return np.ascontiguousarray(plan, dtype=np.int64)
+        return plan
     if snapshot is not None:
-        plan = snapshot.read(sources, targets, counts, slots)
+        plan = snapshot.read(sources, targets, counts, slots, array_min=array_min)
         if plan is not None:
             return plan
     valid = columns < counts[:, None]
     positions = slots[:, None].expand_as(sources)
-    return torch.stack((positions, sources, targets), dim=-1)[valid].tolist()
+    selected = torch.stack((positions, sources, targets), dim=-1)[valid]
+    if array_min and len(selected) >= array_min:
+        return np.ascontiguousarray(selected.cpu().numpy(), dtype=np.int64)
+    return selected.tolist()
 
 
 class DataSystemPageSource:
@@ -186,6 +195,13 @@ class DataSystemPageSource:
         self.store = transfer.store
         self.snapshot = MissPlanSnapshot(transfer.profile)
         self.layer_batch = SharedLayerBatch(transfer, row_layout)
+        self.native_rows_min = (
+            getattr(transfer, "native_rows_min", 0)
+            if getattr(transfer, "native_rows", False) is True
+            and not getattr(transfer, "request_affinity", False)
+            and callable(getattr(transfer, "try_native_rows", None))
+            else 0
+        )
         self.kv_layers = kv_layers
         self.row_layout = row_layout
         self.page_size = row_layout.page_rows
@@ -346,15 +362,46 @@ class DataSystemPageSource:
             owner.close()
             raise
 
+    def _try_native_rows(self, requests, plan, layers):
+        def lookup(index, slot, page, mask, highest):
+            state = requests[slot]
+            if not 0 <= page * self.page_size + highest < state.length:
+                raise ValueError("HiSparse miss points outside committed request rows")
+            return state.pages[layers[index], page]
+
+        targets = []
+        for index in layers:
+            tensor = self.kv_layers[index]
+            if (
+                not tensor.is_contiguous()
+                or tensor.nbytes != tensor.shape[0] * self.item_size_bytes
+            ):
+                return False
+            targets.append((tensor.view(-1).view(torch.uint8), self.row_layout))
+        return self.transfer.try_native_rows(
+            plan, targets, lookup, None, layout=self.row_layout
+        )
+
     def gather(self, requests, plan, layer, followers=()):
         pipeline = vars(self).get("_write_pipeline")
         if pipeline is not None and pipeline.seals.depth:
             pipeline.seals.poll()
+        layers = (layer, *followers)
+        if isinstance(plan, np.ndarray):
+            capacity = min(self.kv_layers[i].shape[0] for i in layers)
+            if len(plan) and (plan[:, 2].min() < 0 or plan[:, 2].max() >= capacity):
+                raise ValueError("HiSparse hot slot is out of bounds")
+            if (
+                self.native_rows_min
+                and len(plan) >= self.native_rows_min
+                and self._try_native_rows(requests, plan, layers)
+            ):
+                return
+            plan = plan.tolist()
         if not plan:
             return
         groups = defaultdict(list)
         targets = {}
-        layers = (layer, *followers)
         capacity = min(self.kv_layers[i].shape[0] for i in layers)
         for slot, source, target in plan:
             state = requests[slot]
