@@ -60,6 +60,7 @@ def requires_healthy_device(method):
 class DataSystemCoordinator(HiSparseCoordinator):
     plan_only = True
     c4_storage = None
+    _c4_slots = False
     handoff = None
     mapped_reader = None
     indexer_queue = None
@@ -151,6 +152,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
         allocator = kwargs["token_to_kv_pool_allocator"]
         if "c4_storage" in params:
             self.c4_storage = self._c4_storage(allocator, params, budget)
+            for flag in ("HISPARSE_SGLANG_C4_SLOTS", "HISPARSE_SGLANG_C4_TAIL"):
+                if os.getenv(flag, "0") not in ("0", "1"):
+                    raise ValueError(f"{flag} must be 0 or 1")
+            self._c4_slots = os.getenv("HISPARSE_SGLANG_C4_SLOTS", "0") == "1"
             pool = allocator.get_hisparse_kvcache()
         else:
             pool = allocator.get_kvcache()
@@ -762,6 +767,61 @@ class DataSystemCoordinator(HiSparseCoordinator):
         if self.mapped_reader is not None:
             self.mapped_reader.before_forward()
 
+    def alloc_device_buffer(self, req):
+        if self._c4_slots:
+            self.requests[req.kv.req_pool_idx].reserved_row = None
+        return super().alloc_device_buffer(req)
+
+    def _active_c4_rows(self, seq_lens, seq_lens_cpu):
+        if not self._c4_slots:
+            return super()._active_c4_rows(seq_lens, seq_lens_cpu)
+        if seq_lens_cpu.device.type != "cpu" or seq_lens_cpu.shape != seq_lens.shape:
+            raise ValueError("C4 decode needs the scheduler's matching CPU lengths")
+        active = [
+            i
+            for i, n in enumerate(seq_lens_cpu.tolist())
+            if n % self.compress_ratio == 0
+        ]
+        if not active:
+            return None
+        if len(active) == seq_lens.numel():
+            return slice(None)
+        indices = torch.tensor(
+            active, device="cpu", dtype=torch.long, pin_memory=seq_lens.is_cuda
+        )
+        return indices.to(device=seq_lens.device, non_blocking=True)
+
+    def _c4_backup_rows(self, pending):
+        # C4 allocates the entire buffer once. The last slot is reused, its bytes change.
+        table = self.req_to_device_buffer
+        rows = [None] * len(pending)
+        missing, slots, hot = [], [], []
+        for i, (slot, pos) in enumerate(pending):
+            cached = self.requests[slot].reserved_row
+            if (
+                pos >= self.device_buffer_size
+                and cached is not None
+                and cached[0] is table
+                and cached[1] == slot
+            ):
+                rows[i] = cached[2]
+            else:
+                missing.append(i)
+                slots.append(slot)
+                hot.append(min(pos, self.device_buffer_size))
+        if missing:
+            fetched = table[slots, hot].tolist()
+            for i, slot, pos, src in zip(missing, slots, hot, fetched, strict=True):
+                rows[i] = src
+                if pos == self.device_buffer_size:
+                    self.requests[slot].reserved_row = table, slot, src
+        stats = self._page_source.snapshot.stats
+        if stats is not None:
+            stats["c4_slot_fetch_batches"] += int(bool(missing))
+            stats["c4_slot_fetch_rows"] += len(missing)
+            stats["c4_slot_hits"] += len(pending) - len(missing)
+        return rows
+
     @requires_healthy_device
     def _eager_backup_previous_token(
         self, seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
@@ -782,9 +842,12 @@ class DataSystemCoordinator(HiSparseCoordinator):
             return
         if self.decode_producer_stream is not None:
             device_module.current_stream().wait_stream(self.decode_producer_stream)
-        slots, positions = zip(*pending)
-        hot = [min(pos, self.device_buffer_size) for pos in positions]
-        rows = self.req_to_device_buffer[list(slots), hot].tolist()
+        if self._c4_slots:
+            rows = self._c4_backup_rows(pending)
+        else:
+            slots, positions = zip(*pending)
+            hot = [min(pos, self.device_buffer_size) for pos in positions]
+            rows = self.req_to_device_buffer[list(slots), hot].tolist()
         for (slot, pos), src in zip(pending, rows):
             self._write_rows(self.requests[slot], pos, [src], self.kv_layers, decode=True)
             if self.mapped_reader is not None:

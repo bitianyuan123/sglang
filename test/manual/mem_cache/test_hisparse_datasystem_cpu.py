@@ -7,6 +7,7 @@ import sys
 import unittest
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -46,6 +47,11 @@ class CPUKernel:
 
     def _run_swap_in_kernel(self, slots, lengths, top, layer, record_plan=False):
         assert record_plan and self.plan_only
+        if hasattr(self, "replay_dst"):
+            self._miss_src.copy_(top)
+            self._miss_dst.copy_(self.replay_dst)
+            self._miss_count.fill_(top.shape[1])
+            return self._miss_dst
         self._miss_src[0, :2] = top[0]
         self.req_device_buffer_tokens[layer, 0, :2] = top[0]
         self._miss_dst[0, :2] = torch.tensor([9, 10])
@@ -728,20 +734,21 @@ class TestHostOnload(unittest.TestCase):
                 )
             connect.assert_not_called()
 
-    def _c4_worker(self, mode, store):
-        allocator = CPUC4Allocator()
+    def _c4_worker(self, mode, store, *, batch=1, top_k=2, device="cpu", config=None):
+        allocator = CPUC4Allocator(4 * batch)
+        allocator.pool.kv_buffer[0] = allocator.pool.kv_buffer[0].to(device)
 
         def init(worker, *, ingress_tokens, **kwargs):
             self.assertEqual(ingress_tokens, 64)
-            worker.device = "cpu"
-            worker.top_k = 2
+            worker.device = device
+            worker.top_k = top_k
             worker.ack_staging_queue = []
             worker.decode_producer_stream = None
             worker._prefetch_groups = {}
             worker._is_shared_index_layer = [False]
             worker._pool_layer_index = None
             worker.req_device_buffer_tokens = torch.full(
-                (1, 1, 65), -1, dtype=torch.int32
+                (1, batch, 65), -1, dtype=torch.int32, device=device
             )
             worker.mem_pool_device = allocator.pool
             worker.compress_ratio = allocator.pool.compress_ratio
@@ -750,24 +757,33 @@ class TestHostOnload(unittest.TestCase):
             worker.device_buffer_size = 64
             worker.enable_prefetch = False
             worker.req_to_token_pool = SimpleNamespace(
-                req_to_token=torch.arange(768).view(1, -1)
+                req_to_token=torch.arange(1024 * batch, device=device).view(batch, -1)
             )
-            worker.req_to_host_pool = torch.full((1, 256), -1, dtype=torch.int64)
+            worker.req_to_host_pool = torch.full(
+                (batch, 256), -1, dtype=torch.int64, device=device
+            )
             worker.req_to_device_buffer = torch.zeros_like(worker.req_to_host_pool)
 
         with (
             patch.object(CPUKernel, "__init__", init),
-            patch.object(self.coord, "open_store", return_value=store) as connect,
+            (
+                patch.object(self.coord, "open_store", return_value=store)
+                if config is None
+                else nullcontext()
+            ) as connect,
         ):
             c = self.coord.DataSystemCoordinator(
-                datasystem={"c4_storage": mode, "extent_pages": 2},
+                datasystem={**(config or {}), "c4_storage": mode, "extent_pages": 2},
                 token_to_kv_pool_allocator=allocator,
                 num_draft_tokens=0,
                 device="cuda",
             )
-        connect.assert_called_once_with(
-            {"extent_pages": 2}, require_prefix_candidate=False
-        )
+        if connect is not None:
+            connect.assert_called_once_with(
+                {"extent_pages": 2}, require_prefix_candidate=False
+            )
+        else:
+            self.addCleanup(c.store.release_native_reads)
         self.addCleanup(c._page_source.close)
         return c
 
@@ -845,8 +861,11 @@ class TestHostOnload(unittest.TestCase):
                     backing[offset : offset + 37376],
                     original[page, :37376].numpy().tobytes(),
                 )
+        c.req_to_device_buffer[0, 64] = 193
         for length in range(768, 774):
-            c.req_to_device_buffer[0, 64] = 193 if length < 773 else 194
+            if length == 773:
+                tensor[3, 576:1152] = original[3, 1152:1728]
+                tensor[3, 36872:36880] = original[3, 36880:36888]
             c._eager_backup_previous_token(
                 None, None, torch.tensor([length]), torch.tensor([0])
             )
@@ -876,6 +895,236 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(c.store.window_used, 0)
         self.assertFalse(endpoint.objects)
         return c.store.profile_snapshot()
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_SGLANG_C4_SLOTS="1",
+        HISPARSE_SGLANG_C4_TAIL="1",
+        HISPARSE_NATIVE_ROWS="0",
+        HISPARSE_NATIVE_INDEX="0",
+        HISPARSE_PRIVATE_TAIL_BYTES="37376",
+        HISPARSE_PROFILE="1",
+    )
+    def test_c4_slot_lifetime_and_private_prefill_budget(self):
+        from hisparse_onload.private_tail import PrivateTail
+
+        store = self.sdk.HiSparseStore(self.client, 8 << 20, extent_pages=2)
+        c = self._c4_worker("interleaved", store, batch=2)
+        for lengths in ([], [5, 9], [4, 8], [3, 4, 12, 9]):
+            seq = torch.tensor(lengths, dtype=torch.int64)
+            idx = c._active_c4_rows(seq, seq.clone())
+            selected = seq[:0] if idx is None else seq[idx]
+            self.assertTrue(torch.equal(selected, seq[seq % 4 == 0]))
+        with self.assertRaisesRegex(ValueError, "matching CPU"):
+            c._active_c4_rows(seq, seq[:-1])
+        a, b = self.req(0), self.req(1)
+        for req in (a, b):
+            req.extend_end = 767
+            c.admit_request_into_staging(req)
+            self.addCleanup(c.release_request, req)
+        first = c.requests[0]
+        self.assertIsInstance(first.pages[0, 2][1], PrivateTail)
+        self.assertEqual(first.pages[0, 2][1].mask, (1 << 63) - 1)
+        self.assertNotIsInstance(c.requests[1].pages[0, 2][1], PrivateTail)
+        self.assertEqual(c.transfer.stats()["tail_used_bytes"], 37376)
+        c.req_to_device_buffer[0, 64] = 193
+        c.req_to_device_buffer[1, 11] = 267
+        self.assertEqual(c._c4_backup_rows([(0, 191)]), [193])
+        self.assertEqual(c._c4_backup_rows([(1, 11), (0, 192)]), [267, 193])
+        self.assertEqual(c._page_source.snapshot.stats["c4_slot_hits"], 1)
+        c.req_to_device_buffer = c.req_to_device_buffer.clone()
+        c.req_to_device_buffer[0, 64] = 194
+        self.assertEqual(c._c4_backup_rows([(0, 193)]), [194])
+        with patch.object(CPUKernel, "alloc_device_buffer", create=True):
+            c.alloc_device_buffer(a)
+        self.assertIsNone(first.reserved_row)
+        c.req_to_device_buffer[0, 64] = 195
+        self.assertEqual(c._c4_backup_rows([(0, 194)]), [195])
+        first.clear_indexes()
+        self.assertIsNone(first.reserved_row)
+        c.release_request(a)
+        c.req_to_device_buffer[0, 64] = 196
+        c.admit_request_into_staging(a)
+        self.assertEqual(c._c4_backup_rows([(0, 191)]), [196])
+        self.assertIsInstance(c.requests[0].pages[0, 2][1], PrivateTail)
+
+    def test_c4_private_worker_replay(self):
+        """Exercise the coordinator and PageTransfer with an injected CUDA or CPU miss plan."""
+        config = os.getenv("HISPARSE_DS_CONFIG")
+        device = os.getenv("HISPARSE_C4_DEVICE", "cpu")
+        mode = os.getenv("HISPARSE_C4_STORAGE", "interleaved")
+        cycles = int(os.getenv("HISPARSE_C4_CYCLES", "8" if config else "1"))
+        if device not in ("cpu", "cuda") or not 1 <= cycles <= 128:
+            raise ValueError("C4 replay requires cpu/cuda and 1..128 cycles")
+        if config:
+            settings = json.loads(Path(config).read_text())
+            if settings.get("native_read_mode") not in ("worker", "client"):
+                raise ValueError("C4 replay requires a native READ route")
+            settings.update(
+                namespace="c4-" + uuid4().hex,
+                profile=True,
+                native_read_prebind="lazy",
+                native_read_prebind_bytes=0,
+                native_commit_bind=False,
+            )
+            store = None
+        else:
+            settings = None
+            endpoint = (
+                IndexedC4Endpoint()
+                if os.getenv("HISPARSE_TEST_ROWS_MEMORY") == "1"
+                else GrantEndpoint()
+            )
+            store = self.sdk.HiSparseStore(
+                endpoint,
+                8 << 20,
+                native_read_mode="client",
+                native_read_trusted=True,
+                extent_pages=2,
+                integrity_mode="standard",
+                profile=True,
+            )
+        batch, width = 4, 64
+        c = self._c4_worker(
+            mode, store, batch=batch, top_k=width, device=device, config=settings
+        )
+        slots = torch.arange(batch, device=device)
+        slots_cpu = slots.cpu()
+        c.replay_dst = (slots[:, None] * 256 + torch.arange(width, device=device)).int()
+        c.req_to_device_buffer[:, width] = slots * 256 + 193
+        lengths = torch.full((batch,), 193, device=device)
+        buffer = c.kv_layers[0]
+        original = buffer.clone()
+        reqs = [self.req(i) for i in range(batch)]
+        for req in reqs:
+            req.extend_end = req.kv.kv_allocated_len = 767
+            self.addCleanup(
+                lambda req=req: (
+                    c.release_request(req)
+                    if req.kv.req_pool_idx in c.requests
+                    else None
+                )
+            )
+
+        def packed(data):
+            return torch.cat(
+                (data[:, :36864].reshape(-1, 576), data[:, 36864:37376].reshape(-1, 8)),
+                dim=1,
+            ).reshape(batch, 256, 584)
+
+        def stamp():
+            if device == "cuda":
+                torch.cuda.synchronize()
+            return perf_counter_ns()
+
+        def backup(length):
+            c._eager_backup_previous_token(
+                None, None, torch.full((batch,), length), slots_cpu
+            )
+
+        expected = packed(original.cpu())
+        samples = []
+        warmup = int(bool(config))
+        for iteration in range(-warmup, cycles):
+            buffer.copy_(original)
+            c._skip_first_backup = [True] * batch
+            c.req_to_host_pool.fill_(-1)
+            c.ack_staging_queue.clear()
+            top = (
+                torch.arange(width)[None, :] * 2 + slots_cpu[:, None] + iteration
+            ) % 128
+            top_device = top.to(device)
+            start = stamp()
+            for req in reqs:
+                c.admit_request_into_staging(req)
+            admitted = stamp()
+            backup(768)
+            submit = stamp()
+            backup(769)
+            submitted = stamp()
+            c._write_pipeline.seals.poll(drain=True)
+            sealed = stamp()
+            for length in (770, 771, 772):
+                backup(length)
+            buffer[3::4, 576:1152].copy_(original[3::4, 1152:1728])
+            buffer[3::4, 36872:36880].copy_(original[3::4, 36880:36888])
+            append = stamp()
+            backup(773)
+            appended = stamp()
+            buffer.fill_(253)
+            before = c.store.profile_snapshot()
+            read = stamp()
+            c.swap_in_selected_pages(slots, lengths, top_device, 0)
+            read_done = stamp()
+            after = c.store.profile_snapshot()
+            plan = np.asarray(
+                [(i, 191 + k, i * 256 + 128 + k) for i in range(batch) for k in (0, 1)],
+                dtype=np.int64,
+            )
+            boundary = stamp()
+            c._apply_plan(plan, 0)
+            boundary_done = stamp()
+            result = packed(buffer.cpu())
+            self.assertTrue(
+                torch.equal(result[:, :width], expected[slots_cpu[:, None], top])
+            )
+            self.assertTrue(torch.equal(result[:, 128:130], expected[:, 193:195]))
+            self.assertTrue(buffer[:, 37376:].eq(253).all())
+            intervals = after.get("read_index_intervals", 0) - before.get(
+                "read_index_intervals", 0
+            )
+            read_bytes = after.get("read_index_bytes", 0) - before.get(
+                "read_index_bytes", 0
+            )
+            if os.getenv("HISPARSE_NATIVE_INDEX") == "required":
+                self.assertEqual(
+                    after["read_index_batches"] - before.get("read_index_batches", 0), 1
+                )
+                self.assertEqual(read_bytes, batch * width * 584)
+                self.assertEqual(
+                    intervals, batch * width * (2 if mode == "native" else 1)
+                )
+            retire = stamp()
+            for req in reqs:
+                c.release_request(req)
+            retired = stamp()
+            self.assertFalse(c.requests)
+            self.assertEqual(c.store.window_used, 0)
+            if iteration >= 0:
+                samples.append(
+                    {
+                        "prefill_ns": admitted - start,
+                        "seal_submit_ns": submitted - submit,
+                        "seal_drain_ns": sealed - submitted,
+                        "append_ns": appended - append,
+                        "swap_ns": read_done - read,
+                        "boundary_ns": boundary_done - boundary,
+                        "retire_ns": retired - retire,
+                        "intervals": intervals,
+                        "indexed_bytes": read_bytes,
+                    }
+                )
+        if config or "HISPARSE_C4_CYCLES" in os.environ:
+            report = {
+                "source": "injected_c4_misses",
+                "live_workers": bool(config),
+                "layout": c.c4_storage.identity,
+                "device": device,
+                "route": c.store.native_read_mode,
+                "extent_pages": 2,
+                "requests": batch,
+                "misses": width,
+                "prebind": "lazy",
+                "slots": c._c4_slots,
+                "prefill_tail": c._page_source.c4_prefill_tail,
+                "warmup": warmup,
+                "samples": samples,
+                "sdk": c.store.profile_snapshot(),
+                "transfer": c.transfer.stats(),
+                "plans": c._page_source.snapshot.stats,
+                "native": c.store.native_read_stats(),
+            }
+            print(json.dumps(report, sort_keys=True))
 
     def purge_prefixes(self, store, keys):
         op_ids = []

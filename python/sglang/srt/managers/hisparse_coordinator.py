@@ -1212,6 +1212,10 @@ class HiSparseCoordinator:
         )
         self.spec_swap.commit_accept_tokens(batch, accept_indices)
 
+    def _active_c4_rows(self, seq_lens, seq_lens_cpu):
+        active = seq_lens % self.compress_ratio == 0
+        return active if torch.any(active) else None
+
     def map_last_loc_to_buffer(
         self,
         seq_lens: torch.Tensor,
@@ -1253,8 +1257,8 @@ class HiSparseCoordinator:
             ] = reserved_buffer_loc
             return
 
-        active_reqs = seq_lens % self.compress_ratio == 0
-        if not torch.any(active_reqs):
+        active_reqs = self._active_c4_rows(seq_lens, seq_lens_cpu)
+        if active_reqs is None:
             return
 
         active_seq_lens = seq_lens[active_reqs]

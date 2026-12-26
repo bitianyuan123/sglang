@@ -36,6 +36,80 @@ requires a dedicated same-Worker reader with native READ off. The optional
 `HISPARSE_INDEXER_QUEUE=1` exports actual misses and does not change the
 transport owner. An enabled queue alone does not establish graph safety.
 
+## Private DeepSeek V4 C4 rows
+
+For a separate DeepSeek V4 C4 pool, set `datasystem.c4_storage` to
+`native` or `interleaved` in `--hisparse-config`. Enable HiSparse and disable
+CUDA graphs, speculative decoding and radix caching. This path requires the
+CUDA V4 pool with 64 compressed rows per 256-token page. It excludes unified
+KV, the TRTLLM backend, mapped history, P/D and shared prefix publication.
+The ordinary DSA path uses linear rows and rejects this setting.
+
+The indexer supplies compressed positions to `swap_in_selected_pages`.
+One row holds 576 value bytes and 8 scale bytes. The GPU always keeps separate
+planes in a 37,440-byte page. DataSystem stores the same layout in `native`
+mode, or 64 contiguous 584-byte records in `interleaved` mode. Writes pack
+the two segments directly into their destination. A private request owns
+its pages and optional extents through retirement.
+
+Two independent switches default to 0.
+
+* `HISPARSE_SGLANG_C4_TAIL=1` places the last incomplete prefill page in
+  the existing `HISPARSE_PRIVATE_TAIL_BYTES` budget. This avoids committing
+  an incomplete object and reading it back to append the next row. With no
+  available space or a durable store the ordinary page path remains active.
+  A complete page can use `HISPARSE_ASYNC_SEAL_DEPTH`. Readers continue to
+  use the private bytes until the commit succeeds and the receipt is installed.
+* `HISPARSE_SGLANG_C4_SLOTS=1` uses the same-step CPU lengths already
+  advanced alongside the GPU lengths by `ScheduleBatch` to select sequences
+  completing a group of four tokens. The previous compressed row is backed
+  up when `(seq_len - 1) % 4 == 0`. Long sequences reuse one reserved device
+  slot. The coordinator caches its physical index after the first lookup and
+  reads the new bytes on every append. Short sequences retain per-row
+  lookup. Allocation, replacement of the device table, clearing the page
+  index and request release invalidate the cached location. Any future
+  in-place relocation outside `alloc_device_buffer` must clear
+  `RequestPages.reserved_row` before moving the slot. Keep this switch off
+  where CPU lengths lag or an allocator can move slots without notifying
+  the coordinator.
+
+### Worker replay without model weights
+
+From the SGLang checkout, point `FIELD_CONFIG` at a volatile staged DataSystem
+configuration with standard integrity, packed reads and a Worker or trusted
+Client route. The test uses a fresh namespace, lazy binding, two-page extents
+and no commit-time binding. Keep the existing endpoint trust settings.
+
+```bash
+test -s "${FIELD_CONFIG:?set FIELD_CONFIG to the Worker JSON file}" || exit 1
+export HISPARSE_DS_CONFIG="$FIELD_CONFIG" HISPARSE_PROFILE=1
+export HISPARSE_READ_POLICY=exact HISPARSE_SCOPED_READS=1 HISPARSE_MERGE_TAILS=1
+export HISPARSE_PRIVATE_TAIL_BYTES=1048576 HISPARSE_ASYNC_SEAL_DEPTH=4
+export HISPARSE_NATIVE_INDEX=required HISPARSE_NATIVE_ROWS=required HISPARSE_NATIVE_ROWS_MIN=1
+export HISPARSE_C4_STORAGE=interleaved HISPARSE_C4_DEVICE=cuda HISPARSE_C4_CYCLES=8
+export HISPARSE_SGLANG_C4_TAIL=1 HISPARSE_SGLANG_C4_SLOTS=1
+python -B test/manual/mem_cache/test_hisparse_datasystem_cpu.py \
+  TestHostOnload.test_c4_private_worker_replay
+```
+
+Start with `HISPARSE_C4_DEVICE=cpu`, then repeat with `cuda`. Without
+`HISPARSE_DS_CONFIG` the test uses an in-memory fixture. Each cycle admits
+four 767-token requests, seals row 191, appends row 192 and verifies one
+4 × 64 sparse read plus the two boundary rows per request. The indexed
+sparse read must fetch 149,504 bytes in 512 native or 256 interleaved
+intervals. The replay injects misses into the coordinator and exercises
+the actual page source, transfer and worker calls. It excludes the model,
+top-k kernel, scheduler mapping, P/D and attention.
+
+Compare both layouts with both switches off, then vary each switch
+independently and together in forward and reverse order. JSON `samples`
+excludes the single warmup cycle. Timings include synchronization at each
+CUDA stage boundary. SDK, transfer, plan and native counters include warmup.
+Compare prefill, seal submission and drain, append, swap, boundary read and
+retirement separately. Track `c4_slot_fetch_batches` and `c4_slot_hits`
+for writeback, and `write_base_read_bytes` for copy-on-write. This short
+replay checks costs and correctness. It cannot establish model TPOT or p99.
+
 ## Batching a shared index group
 
 A single layer already submits the missing pages of several requests via

@@ -37,8 +37,12 @@ class RequestPages:
     seals: DeferredSeals | None = None
     extent_pages: int = 1
     row_indexes: dict | None = None
+    reserved_row: tuple[torch.Tensor, int, int] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def clear_indexes(self):
+        self.reserved_row = None
         tables, self.row_indexes = self.row_indexes, {}
         for table in (tables or {}).values():
             try:
@@ -100,6 +104,7 @@ class RequestPages:
 
     def release_drained(self):
         self.seals = None
+        self.reserved_row = None
         if self.row_indexes:
             self.clear_indexes()
         if self.inherited is not None:
@@ -230,6 +235,9 @@ class DataSystemPageSource:
         self.store = transfer.store
         self.snapshot = MissPlanSnapshot(transfer.profile)
         self.c4 = c4
+        self.c4_prefill_tail = (
+            c4 is not None and os.getenv("HISPARSE_SGLANG_C4_TAIL", "0") == "1"
+        )
         self.storage_layout = row_layout if c4 is None else c4.storage
         self._write_options = {} if c4 is None else {"storage_layout": c4.storage}
         self.layer_batch = SharedLayerBatch(transfer, self.storage_layout)
@@ -335,7 +343,7 @@ class DataSystemPageSource:
                 )
                 tail_valid = None
                 if (
-                    decode
+                    (decode or self.c4_prefill_tail)
                     and offset + count < self.page_size
                     and getattr(transfer, "tail_pool", None)
                 ):
