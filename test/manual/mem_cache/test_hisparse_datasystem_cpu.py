@@ -1362,7 +1362,7 @@ class TestHostOnload(unittest.TestCase):
         self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
         self.assertFalse(any(p.store._writer.refcounts.values()))
 
-    def _pd_direct_peers(self, mode, *, entries=32):
+    def _pd_direct_peers(self, mode, *, entries=32, length=5):
         from hisparse_onload import ReadPolicy
         from onload_tests.r9_client_loopback import setup
 
@@ -1379,11 +1379,156 @@ class TestHostOnload(unittest.TestCase):
             peer.kv_layers[1] = peer.kv_layers[0] + 51
             peer.index_layers[1] = peer.index_layers[0] + 33
             peer.shards.update(("kv1", "index1"))
-        self.assertEqual(d.prepare_pd_receive(b, 5, allow_prefix=True), 2)
+        for req in (a, b):
+            req.origin_input_ids = array("q", range(length))
+            req.kv.kv_allocated_len = length
+        self.assertEqual(d.prepare_pd_receive(b, length, allow_prefix=True), 2)
         self.assertIsNone(p.publish_pd_snapshot(a))
         for tensor in d.index_layers.values():
             tensor.fill_(216)
         return p, d, a, b, channel
+
+    @patch.dict(os.environ, HISPARSE_PD_PUBLIC_PAGES="1")
+    def test_pd_extent_private_rows_and_tail(self):
+        from onload_tests.r9_pull_loopback import direct_mock
+
+        for mode in ("staged", "required"):
+            for width in (1, 2, 3, 8):
+                with (
+                    self.subTest(mode=mode, width=width),
+                    patch.dict(os.environ, HISPARSE_PD_EXTENT_PAGES=str(width)),
+                    direct_mock(),
+                ):
+                    self._check_pd_extents(mode, width)
+
+    def _check_pd_extents(self, mode, width):
+        self.setUp()
+        p, d, a, b, link = self._pd_direct_peers(mode, length=13)
+        count = (5 + width - 1) // width
+        self.assertEqual(p.handoff.stats["private_kv_objects_written"], 2 * (count + 1))
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        history = d.requests[1]
+        self.assertEqual(d.handoff.stats["public_pages"], 1)
+        self.assertEqual(d.handoff.stats["private_kv_objects"], 2 * (count + 1))
+        self.assertEqual(d.handoff.stats["private_kv_copy_bytes"], 0)
+        self.assertEqual(len(link.kv.imported), 2 * (count + 2))
+        self.assertEqual(len(history.pages), 14)
+        if width > 1:
+            self.assertIs(history.pages[0, 1][1], history.pages[0, 2][1])
+            self.assertNotEqual(history.pages[0, 1][1], history.pages[1, 1][1])
+            self.assertEqual(history.pages[0, 1][1].size, 6 * min(5, width))
+        self.assertEqual(history.pd_tail[0][1].size, 6)
+        d._write_rows(history, 13, [0], d.kv_layers, decode=True)
+        controls = (list(link.kv.events), list(link.kv.gets), list(link.kv.lookups))
+        before = d.transfer.stats()
+        wanted = [1, 2, 5, 8, 11, 12, 13]
+        plan = [(1, src, dst) for dst, src in enumerate(wanted)]
+        for layer in d.kv_layers:
+            d.kv_layers[layer].fill_(211)
+            d._apply_plan(plan, layer)
+            expected = p.kv_layers[layer][wanted[:-1] + [0]]
+            torch.testing.assert_close(d.kv_layers[layer][: len(wanted)], expected)
+            self.assertTrue((d.kv_layers[layer][len(wanted) :] == 211).all())
+        with self.assertRaisesRegex(ValueError, "outside committed"):
+            d._apply_plan([(1, 14, 9)], 0)
+        self.assertEqual(controls, (link.kv.events, link.kv.gets, link.kv.lookups))
+        after = d.transfer.stats()
+        for key in ("pull_selected_bytes", "pull_unique_bytes"):
+            self.assertEqual(after[key] - before[key], len(wanted) * 3 * 2)
+        d.release_request(b)
+        self.assertFalse(link.kv.imported or link.kv.regions or history.pd_extents)
+        self.assertFalse(any(link.kv.refcounts.values()))
+        d.transfer.close_reads()
+
+    @patch.dict(os.environ, HISPARSE_PD_EXTENT_PAGES="2", HISPARSE_PD_PUBLIC_PAGES="0")
+    def test_pd_extent_role_or_schema_substitution_rejected(self):
+        for field in ("metadata", "role", "index", "missing"):
+            with self.subTest(field=field):
+                self.setUp()
+                p, d, a, b, claim = self.adopt_peers(length=9)
+                self.assertEqual(claim.metadata["schema"], "sglang-dsa-extents-v3")
+                self.assertEqual(claim.metadata["public"], [])
+                self.assertNotIn("1/kv0", claim.shards)
+                if field == "metadata":
+                    claim.metadata["extent_pages"] = 3
+                else:
+                    claim.shards = dict(claim.shards)
+                    role = "index0" if field == "index" else "kv0"
+                    other = claim.shards.pop(f"2/{role}")
+                    if field != "missing":
+                        claim.shards[f"2/{role}"] = claim.shards[f"0/{role}"]
+                        claim.shards[f"0/{role}"] = other
+                done, error = d.accept_pd_snapshot(b)
+                self.assertTrue(done and error)
+                self.assertNotIn(1, d.requests)
+                self.assertEqual(p.poll_pd_snapshot(a, False), "failed")
+                self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    @patch.dict(os.environ, HISPARSE_PD_EXTENT_PAGES="3", HISPARSE_PD_PUBLIC_PAGES="2")
+    def test_pd_extent_boundaries_after_prefix_rejection(self):
+        p, d = self.handoff_peers()
+        a, b = self.req(0), self.req(1)
+        for peer, req in ((p, a), (d, b)):
+            peer.handoff = self.coord.DataSystemPDHandoff(peer, "ab" * 32, mode="adopt")
+            req.origin_input_ids = array("q", range(12))
+            req.kv.kv_allocated_len = 12
+        publish = p._publish_page
+        rejected = p.handoff._prefix_keys(a, 12)[1]
+
+        def prefix(key, *args):
+            return None if key == rejected else publish(key, *args)
+
+        with patch.object(p, "_publish_page", side_effect=prefix):
+            self.assertIsNone(p.publish_pd_snapshot(a))
+        d.prepare_pd_receive(b, 12, allow_prefix=True)
+        self.assertEqual(d.accept_pd_snapshot(b), (True, None))
+        self.assertEqual(p.poll_pd_snapshot(a, False), "acked")
+        state = d.requests[1]
+        self.assertEqual(d.handoff.stats["public_pages"], 1)
+        self.assertEqual(
+            [state.pages[0, i][1].size for i in range(6)], [6, 18, 18, 18, 12, 12]
+        )
+        self.assertFalse(state.pd_tail)
+        d.kv_layers[0].zero_()
+        d._apply_plan([(1, pos, pos) for pos in range(12)], 0)
+        torch.testing.assert_close(d.kv_layers[0][:12], p.kv_layers[0][:12])
+        del state.pages[0, 2]
+        with self.assertRaises(KeyError):
+            d._apply_plan([(1, 4, 0)], 0)
+        del state.pages[0, 1]
+        d._apply_plan([(1, 6, 0)], 0)
+        torch.testing.assert_close(d.kv_layers[0][0], p.kv_layers[0][6])
+        d.release_request(b)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
+
+    def test_pd_extent_limits_and_write_window_failure(self):
+        p, _ = self.handoff_peers()
+        for variable, value in (
+            ("HISPARSE_PD_EXTENT_PAGES", "0"),
+            ("HISPARSE_PD_EXTENT_PAGES", "257"),
+            ("HISPARSE_PD_PUBLIC_PAGES", "-1"),
+        ):
+            with (
+                self.subTest(variable=variable, value=value),
+                patch.dict(os.environ, {variable: value}),
+            ):
+                with self.assertRaises(ValueError):
+                    self.coord.DataSystemPDHandoff(p, "ab" * 32, mode="adopt")
+                legacy = self.coord.DataSystemPDHandoff(p, "ab" * 32, mode="copy")
+                self.assertFalse(legacy.extent_protocol)
+        a = self.req(0)
+        a.origin_input_ids = array("q", range(12))
+        a.kv.kv_allocated_len = 12
+        p.store = self.sdk.HiSparseStore(p.store._writer, 12)
+        p.transfer = PageTransfer(p.store)
+        with patch.dict(
+            os.environ, HISPARSE_PD_EXTENT_PAGES="3", HISPARSE_PD_PUBLIC_PAGES="1"
+        ):
+            p.handoff = self.coord.DataSystemPDHandoff(p, "ab" * 32, mode="adopt")
+        self.assertIn("failed", p.publish_pd_snapshot(a))
+        self.assertFalse(p.handoff.senders)
+        self.assertFalse(any(p.store._writer.refcounts.values()))
 
     @patch.dict(
         os.environ,

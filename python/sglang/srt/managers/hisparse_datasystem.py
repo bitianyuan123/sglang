@@ -67,6 +67,7 @@ class _RequestPages:
     direct_ready: bool = False
     pd_history: object | None = None
     pd_tail: dict = field(default_factory=dict)
+    pd_extents: dict[int, tuple[int, RowLayout]] = field(default_factory=dict)
     retired: list = field(default_factory=list)
     seals: DeferredSeals | None = None
 
@@ -92,6 +93,7 @@ class _RequestPages:
             self.pd_history.release()
             self.pd_history = None
             self.pd_tail.clear()
+            self.pd_extents.clear()
         if callable(getattr(self.transfer, "discard_host_cache", None)):
             self.transfer.discard_host_cache()
         limit = getattr(self.owner, "max_close_batch_size", None)
@@ -553,7 +555,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
         logical_rows=(),
         decode=False,
         pd_prefix=None,
+        pd_extent_pages=1,
     ):
+        if pd_extent_pages != 1 and (decode or start or state.pages):
+            raise ValueError("Only an empty P/D producer can pack full KV pages")
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
         length = len(rows)
@@ -572,6 +577,10 @@ class DataSystemCoordinator(HiSparseCoordinator):
             page, offset = divmod(start + consumed, self.page_size)
             count = min(length - consumed, self.page_size - offset)
             shared = page < len(keys) and offset == 0 and count == self.page_size
+            width = 1
+            if not shared and pd_extent_pages > 1 and count == self.page_size:
+                width = min(pd_extent_pages, (length - consumed) // self.page_size)
+                count *= width
             transfer = self.transfer if shared else state.transfer
             op_id = keys[page] if shared else f"page{page}_{offset}_{count}"
             sources = rows[consumed : consumed + count]
@@ -629,7 +638,7 @@ class DataSystemCoordinator(HiSparseCoordinator):
                     layers,
                     self.row_layout,
                     pairs,
-                    self.page_size * self.item_size_bytes,
+                    width * self.page_size * self.item_size_bytes,
                     tail_valid=tail_valid,
                     complete=(
                         decode
@@ -652,6 +661,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 role = f"kv{layer}"
                 ref = shards[role]
                 changes[layer, page] = transfer, ref
+                if width > 1:
+                    for sibling in range(page + 1, page + width):
+                        changes[layer, sibling] = changes[layer, page]
                 if isinstance(ref, PrivateTail) and ref.complete:
                     completed.append(((layer, page), ref, op_id + role))
             consumed += count
@@ -890,6 +902,11 @@ class DataSystemCoordinator(HiSparseCoordinator):
                 and source < state.pd_prefix_len
                 and page == state.pd_prefix_len // self.page_size
             )
+            if state.pd_extents and (extent := state.pd_extents.get(page)):
+                anchor, _ = extent
+                offset += (page - anchor) * self.page_size
+                if state.pages[layer, page] is state.pages.get((layer, anchor)):
+                    page = anchor
             groups[slot, page, original_tail].append((offset, target))
         reads = []
         for (slot, page, original_tail), pairs in groups.items():
@@ -897,7 +914,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
             transfer, ref = (
                 state.pd_tail[layer] if original_tail else state.pages[layer, page]
             )
-            item = (ref, self.kv_layers[layer], self.row_layout, self.row_layout, pairs)
+            extent = state.pd_extents.get(page)
+            src = extent[1] if extent else self.row_layout
+            item = (ref, self.kv_layers[layer], src, self.row_layout, pairs)
             reader = ref if isinstance(ref, PrivateTail) else transfer
             reads.append((reader, state.request_id, item))
         gather_scoped(reads)

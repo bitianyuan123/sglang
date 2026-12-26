@@ -188,8 +188,8 @@ private KV in the decoder's own namespace before acknowledging the claim.
 `PageTransfer.retain_scoped_reads()` from the shared onload package. The
 mode is bound to the bootstrap ticket. Configure both sides identically.
 
-1. P publishes the completed public prefix plus every private page and
-   indexer role. The sealed handoff includes the ordered public keys, their
+1. P publishes the completed public prefix plus every private KV object
+   and indexer role. The sealed handoff includes the ordered public keys, their
    immutable manifest digest, valid length and page geometry. The producer
    does not prepare direct READ grants for write-only private objects.
 2. D claims the ticket once, retains the public prefix as one group and
@@ -248,6 +248,8 @@ resident history, placement and registration budget for each comparison.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `HISPARSE_PD_EXTENT_PAGES` | `1` | In adopt mode, group up to 1–256 consecutive complete private KV pages in one object per layer. |
+| `HISPARSE_PD_PUBLIC_PAGES` | Unset | In adopt mode, cap the number of public prefix pages. Set `0` for a private handoff. Unset keeps all eligible public pages. |
 | `HISPARSE_PD_PUBLIC_BATCH` | `1` | In adopt mode P pins the verified prefix as a group. Use `0` for per-page retain and release. |
 | `HISPARSE_WRITE_PIPELINE` | `0` | P can also submit independent private indexer writes at depth `1`, `2` or `4`. Publication waits for all receipts. |
 | `HISPARSE_PD_INDEX_BATCH` | `128` | D imports 1–1024 indexer objects per batch, subject to the SDK window and staged buffer. |
@@ -285,6 +287,47 @@ remaining wait after index import. The totals include nested intervals.
 Use wall-clock admission time and the gap between the first and second
 generated tokens to judge overlap. If the router streams the first token
 from P, part of the admission cost falls after that token.
+
+#### Group complete private KV pages
+
+Use identical settings on P and D. The ticket and sealed metadata bind
+both options when you set a public limit or use a group width above one.
+For example, run each side with the following environment before starting
+its CUDA DSA worker.
+
+```bash
+export HISPARSE_PD_PUBLIC_PAGES=2
+export HISPARSE_PD_EXTENT_PAGES=8
+```
+
+P keeps up to two eligible public pages independently reusable. P writes
+each subsequent group of up to eight complete private pages from the
+device into a single DataSystem write window for that layer. Each indexer
+page and the partial KV tail keep separate objects. A rejected public
+page starts the private suffix. For 13 full pages and a partial tail,
+two successful public pages leave 11 private full pages. This produces
+three private KV objects per layer (8, 3 and the tail).
+
+D validates the roles, sizes and page geometry before installing its local
+table. Every page in a group references the same object. For a request
+row `p` in a group starting at logical page `g`, the source byte offset
+is `(p - g * page_size) * item_size_bytes`. The direct client can read
+only selected rows in both `staged` and `required` modes. Whole-object
+Get can amplify reads by the group width. Check actual transferred bytes.
+
+Group pages only when they share one request, layer, reader set and
+release lifetime. The physical grant covers the whole object. Dropping
+a logical page leaves its siblings readable. DataSystem can reclaim the
+object after the request drains and releases its grants. Keep width one
+when you need to revoke pages individually. Size the write window and
+registration budget for the largest object, including concurrent writes.
+
+Compare widths 1, 2, 8 and 32 at a fixed public limit, then repeat with
+your normal prefix policy. Record P's `private_kv_objects_written`, D's
+`private_kv_objects` and `packed_logical_pages` (summed across layers),
+MR imports per port, peak registered bytes and admission p99. Verify the
+same selected rows, indexer content, tail appends and cleanup. Run the
+CPU test above with `-k pd_extent` for staged and direct loopback checks.
 
 #### DataSystem Indexer and CUDA Graph
 

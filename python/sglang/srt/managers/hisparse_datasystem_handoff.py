@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from hisparse_onload import DrainError, RowLayout, Segment
 from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.extents import extent_pages, public_pages
 from yr.datasystem.hisparse import CommitConflict
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,9 @@ class DataSystemPDHandoff:
         if mode not in ("copy", "adopt"):
             raise ValueError("invalid DataSystem handoff mode")
         self.adopt = mode == "adopt"
+        self.extent_pages = extent_pages() if self.adopt else 1
+        self.public_limit = public_pages() if self.adopt else None
+        self.extent_protocol = self.extent_pages > 1 or self.public_limit is not None
         self.index_batch = int(os.getenv("HISPARSE_PD_INDEX_BATCH", "128"))
         if not 1 <= self.index_batch <= 1024:
             raise ValueError("HISPARSE_PD_INDEX_BATCH must be in [1, 1024]")
@@ -179,6 +183,8 @@ class DataSystemPDHandoff:
             sorted(c.shards),
             sorted((i, t.stride(0), str(t.dtype)) for i, t in c.index_layers.items()),
         )
+        if self.extent_protocol:
+            context += ("sglang-dsa-extents-v3", self.extent_pages, self.public_limit)
         return hmac.new(
             self.secret,
             json.dumps(context, separators=(",", ":")).encode(),
@@ -202,7 +208,25 @@ class DataSystemPDHandoff:
                 tail_rows=length % self.coord.page_size,
                 public_digest=digest.hexdigest(),
             )
+            if self.extent_protocol:
+                result.update(
+                    schema="sglang-dsa-extents-v3",
+                    extent_pages=self.extent_pages,
+                    public_limit=self.public_limit,
+                )
         return result
+
+    def _prefix_keys(self, req, length):
+        if self.public_limit is not None:
+            length = min(length, self.public_limit * self.coord.page_size)
+        return self.coord._prefix_keys(req, length)
+
+    def _private_extents(self, length, first):
+        full, tail = divmod(length, self.coord.page_size)
+        for page in range(first, full, self.extent_pages):
+            yield page, min(self.extent_pages, full - page)
+        if tail:
+            yield full, 1
 
     def prepare(self, req, length):
         skip = (length - 1) // self.coord.page_size * self.coord.page_size
@@ -268,7 +292,7 @@ class DataSystemPDHandoff:
         logical = c.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :length].long()
         physical = c.mem_pool_device.translate_loc_from_full_to_hisparse_device(logical)
         logical = logical.tolist()
-        keys = c._prefix_keys(req, length)
+        keys = self._prefix_keys(req, length)
         state = c._new_state(req.rid, producer=True)
         try:
             prefix = (
@@ -284,6 +308,7 @@ class DataSystemPDHandoff:
                 keys=keys,
                 logical_rows=logical,
                 pd_prefix=prefix,
+                pd_extent_pages=self.extent_pages,
             )
             public = prefix.pages if prefix is not None else state.holds
             shared = keys[: len(public)]
@@ -297,10 +322,10 @@ class DataSystemPDHandoff:
                 )
             private = {}
             first = len(shared) * c.page_size
-            for start in range(first, length, c.page_size):
-                page = start // c.page_size
+            for page, _ in self._private_extents(length, len(shared)):
                 for layer in c.kv_layers:
                     private[f"{page}/kv{layer}"] = state.pages[layer, page][1]
+            self.stats.update(private_kv_objects_written=len(private))
             if first < length and c.index_layers:
                 begin = time.monotonic_ns()
                 private.update(self._write_indexes(state, first, logical))
@@ -499,23 +524,43 @@ class DataSystemPDHandoff:
         pages = (length + c.page_size - 1) // c.page_size
         pipeline = self.adopt and getattr(c.transfer, "pd_pipeline", False)
         sources, copies = [], []
+        private = tuple(self._private_extents(length, len(public)))
+        layouts = {}
+        for page, width in private:
+            if width == 1:
+                continue
+            if width not in layouts:
+                layouts[width] = RowLayout.linear(
+                    c.page_size * width, c.item_size_bytes
+                )
+            binding = page, layouts[width]
+            for sibling in range(page, page + width):
+                state.pd_extents[sibling] = binding
         copy_ns = private_bytes = 0
         for layer in c.kv_layers:
             role = f"kv{layer}"
-            for page in range(pages):
-                start = page * c.page_size
-                shared = page < len(public)
-                transfer = c.transfer if shared else reader
-                ref = public[page][role] if shared else claim.shards[f"{page}/{role}"]
+            for page, shards in enumerate(public):
+                ref = shards[role]
                 if ref.size != c.row_layout.page_bytes:
                     raise ValueError("incompatible DataSystem KV page")
-                if shared or self.adopt:
-                    sources.append((transfer.store, ref))
-                    if not shared:
-                        private_bytes += ref.size
-                    state.pages[layer, page] = transfer, ref
-                    if start + c.page_size > length:
-                        state.pd_tail[layer] = transfer, ref
+                sources.append((c.store, ref))
+                state.pages[layer, page] = c.transfer, ref
+            for page, width in private:
+                ref = claim.shards[f"{page}/{role}"]
+                if ref.size != width * c.row_layout.page_bytes:
+                    raise ValueError("incompatible DataSystem KV page")
+                if self.extent_protocol:
+                    count = min(width * c.page_size, length - page * c.page_size)
+                    if ref.op_id != f"page{page}_0_{count}{role}":
+                        raise ValueError("DataSystem KV extent role changed")
+                if self.adopt:
+                    sources.append((reader.store, ref))
+                    private_bytes += ref.size
+                    binding = reader, ref
+                    for sibling in range(page, page + width):
+                        state.pages[layer, sibling] = binding
+                    if (page + width) * c.page_size > length:
+                        state.pd_tail[layer] = binding
                 else:
                     begin = time.monotonic_ns()
                     with claim.store.acquire_read(ref) as lease:
@@ -542,6 +587,8 @@ class DataSystemPDHandoff:
         self.stats.update(
             public_pages=len(public),
             private_pages=pages - len(public),
+            private_kv_objects=len(private) * len(c.kv_layers),
+            packed_logical_pages=len(state.pd_extents) * len(c.kv_layers),
             private_kv_referenced_bytes=private_bytes,
             private_kv_copy_bytes=0,
             private_kv_copy_ns=copy_ns,
@@ -622,7 +669,11 @@ class DataSystemPDHandoff:
             if layer not in layouts:
                 layouts[layer] = self._index_layout(tensor)
             layout = layouts[layer]
-            yield claim.shards[f"{page}/index{layer}"], tensor, layout, layout, pairs
+            role = f"{page}/index{layer}"
+            ref = claim.shards[role]
+            if self.extent_protocol and ref.op_id != role:
+                raise ValueError("DataSystem indexer role changed")
+            yield ref, tensor, layout, layout, pairs
 
     def accept(self, req):
         key = self.key(req)
@@ -666,12 +717,16 @@ class DataSystemPDHandoff:
                 or length != len(req.origin_input_ids)
                 or length <= 0
                 or not isinstance(keys, list)
-                or keys != c._prefix_keys(req, length)[: len(keys)]
+                or keys != self._prefix_keys(req, length)[: len(keys)]
             ):
                 raise ValueError("incompatible DataSystem handoff metadata")
             private_start = len(keys) * c.page_size
             private_pages = len(range(private_start, length, c.page_size))
-            if len(claim.shards) != private_pages * len(c.shards):
+            full, tail = divmod(length, c.page_size)
+            kv_objects = len(range(len(keys), full, self.extent_pages)) + bool(tail)
+            if len(claim.shards) != (
+                kv_objects * len(c.kv_layers) + private_pages * len(c.index_layers)
+            ):
                 raise ValueError("incomplete DataSystem private snapshot")
             logical = c.req_to_token_pool.req_to_token[slot, :length].tolist()
             self._admit_history(state, claim, keys, length, logical)
