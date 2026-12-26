@@ -68,14 +68,15 @@ class RequestPages:
             min(self.transfer.store.window_bytes, 64 << 20) // page_bytes,
         )
 
-    def write_extent(self, name, tensor, layout, rows, count):
+    def write_extent(self, name, tensor, layout, rows, count, *, storage_layout=None):
+        target = storage_layout or layout
         width = layout.page_rows
         pairs = [
             list(zip(rows[i : i + width], range(width), strict=True))
             for i in range(0, count * width, width)
         ]
         return self.transfer.write_extent(
-            name, tensor, layout, layout, pairs, layout.page_bytes
+            name, tensor, layout, target, pairs, target.page_bytes
         )
 
     def drain_retired(self):
@@ -224,11 +225,14 @@ def export_miss_plan(
 
 
 class DataSystemPageSource:
-    def __init__(self, transfer, row_layout, kv_layers):
+    def __init__(self, transfer, row_layout, kv_layers, *, c4=None):
         self.transfer = transfer
         self.store = transfer.store
         self.snapshot = MissPlanSnapshot(transfer.profile)
-        self.layer_batch = SharedLayerBatch(transfer, row_layout)
+        self.c4 = c4
+        self.storage_layout = row_layout if c4 is None else c4.storage
+        self._write_options = {} if c4 is None else {"storage_layout": c4.storage}
+        self.layer_batch = SharedLayerBatch(transfer, self.storage_layout)
         self.native_rows_min = (
             getattr(transfer, "native_rows_min", 0)
             if getattr(transfer, "native_rows", False) is True
@@ -244,7 +248,8 @@ class DataSystemPageSource:
         self.kv_layers = kv_layers
         self.row_layout = row_layout
         self.page_size = row_layout.page_rows
-        self.item_size_bytes = row_layout.page_bytes // self.page_size
+        self.rows_per_entry = 1 if c4 is None else self.page_size
+        self.entry_bytes = row_layout.page_bytes * self.rows_per_entry // self.page_size
 
     def close(self):
         pipeline = vars(self).get("_write_pipeline")
@@ -258,6 +263,8 @@ class DataSystemPageSource:
     def append(self, state, start, rows, tensors, *, keys=(), publish=None, decode=False):
         if start != state.length:
             raise ValueError(f"DataSystem append at {start} after {state.length} rows")
+        if self.c4 is not None and (keys or state.inherited is not None):
+            raise ValueError("DataSystem C4 pages are request-private")
         length = len(rows)
         if decode and self._write_pipeline.seals.depth:
             self._write_pipeline.seals.poll()
@@ -278,7 +285,7 @@ class DataSystemPageSource:
                     keys = ()
                     shared = False
                 if not shared and not offset:
-                    n = state.extent_count(self.row_layout, length - consumed)
+                    n = state.extent_count(self.storage_layout, length - consumed)
                     if n > 1:
                         span = rows[consumed : consumed + n * self.page_size]
                         if isinstance(span, torch.Tensor):
@@ -290,6 +297,7 @@ class DataSystemPageSource:
                                 self.row_layout,
                                 span,
                                 n,
+                                storage_layout=self.storage_layout,
                             )
                             for i, ref in zip(range(n), refs, strict=True):
                                 changes[layer, page + i] = state.transfer, ref
@@ -344,7 +352,7 @@ class DataSystemPageSource:
                     layers,
                     self.row_layout,
                     pairs,
-                    self.page_size * self.item_size_bytes,
+                    self.storage_layout.page_bytes,
                     tail_valid=tail_valid,
                     base_store=inherited.store if fork else None,
                     complete=(
@@ -359,6 +367,7 @@ class DataSystemPageSource:
                             )
                         )
                     ),
+                    **self._write_options,
                 )
             for layer in self.kv_layers:
                 role = f"kv{layer}"
@@ -402,7 +411,10 @@ class DataSystemPageSource:
     def new_request(self, request_id):
         owner = self.store.private_request()
         try:
-            return RequestPages(owner, self.transfer.for_store(owner.store), request_id)
+            state = RequestPages(owner, self.transfer.for_store(owner.store), request_id)
+            if self.c4 is not None:
+                state.extent_pages = self.store.extent_pages
+            return state
         except BaseException:
             owner.close()
             raise
@@ -413,7 +425,7 @@ class DataSystemPageSource:
         state.row_indexes = {}
         try:
             for layer in self.kv_layers:
-                table = self.transfer.new_row_index(self.row_layout)
+                table = self.transfer.new_row_index(self.storage_layout)
                 if table is None:
                     state.clear_indexes()
                     return
@@ -450,7 +462,7 @@ class DataSystemPageSource:
             tensor = self.kv_layers[index]
             if (
                 not tensor.is_contiguous()
-                or tensor.nbytes != tensor.shape[0] * self.item_size_bytes
+                or tensor.nbytes != tensor.shape[0] * self.entry_bytes
             ):
                 return False
             targets.append((tensor.view(-1).view(torch.uint8), self.row_layout))
@@ -460,17 +472,19 @@ class DataSystemPageSource:
             if indexes is not None:
                 options["indexes"] = indexes
         return self.transfer.try_native_rows(
-            plan, targets, lookup, None, layout=self.row_layout, **options
+            plan, targets, lookup, None, layout=self.storage_layout, **options
         )
 
     def gather(self, requests, plan, layer, followers=()):
         pipeline = vars(self).get("_write_pipeline")
         if pipeline is not None and pipeline.seals.depth:
             pipeline.seals.poll()
+        if len(plan) == 0:
+            return
         layers = (layer, *followers)
+        capacity = min(self.kv_layers[i].shape[0] for i in layers) * self.rows_per_entry
         if isinstance(plan, np.ndarray):
-            capacity = min(self.kv_layers[i].shape[0] for i in layers)
-            if len(plan) and (plan[:, 2].min() < 0 or plan[:, 2].max() >= capacity):
+            if plan[:, 2].min() < 0 or plan[:, 2].max() >= capacity:
                 raise ValueError("HiSparse hot slot is out of bounds")
             if (
                 self.native_rows_min
@@ -479,11 +493,8 @@ class DataSystemPageSource:
             ):
                 return
             plan = plan.tolist()
-        if not plan:
-            return
         groups = defaultdict(list)
         targets = {}
-        capacity = min(self.kv_layers[i].shape[0] for i in layers)
         for slot, source, target in plan:
             state = requests[slot]
             if not 0 <= source < state.length:
@@ -503,7 +514,7 @@ class DataSystemPageSource:
             for (slot, page), pairs in groups.items():
                 state = requests[slot]
                 transfer, ref = state.pages[index, page]
-                item = (ref, dst, self.row_layout, self.row_layout, pairs)
+                item = (ref, dst, self.storage_layout, self.row_layout, pairs)
                 reader = ref if isinstance(ref, PrivateTail) else transfer
                 reads.append((reader, state.request_id, item))
         gather_scoped(reads, disjoint=not followers)

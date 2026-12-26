@@ -645,11 +645,12 @@ class HiSparseCoordinator:
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
         if self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
-            num_host_pages = (
-                self.token_to_kv_pool_allocator.size_full // self.compress_ratio
-                + page_size
-                - 1
-            ) // page_size
+            host_rows = (
+                ingress_tokens
+                if self.plan_only and ingress_tokens is not None
+                else self.token_to_kv_pool_allocator.size_full // self.compress_ratio
+            )
+            num_host_pages = (host_rows + page_size - 1) // page_size
             self.mem_pool_host = DeepSeekV4PagedHostPool(
                 pool_name="dsv4_hisparse_c4",
                 device_buffers=self.mem_pool_device.kv_buffer,

@@ -64,11 +64,39 @@ class CPUKernel:
         ].clone()
 
 
+class CPUC4Allocator:
+    def __init__(self, pages=4):
+        self.pool = SimpleNamespace(
+            page_size=64,
+            compress_ratio=4,
+            bytes_per_page_padded=37440,
+            kv_cache_total_dim=584,
+            store_dtype=torch.uint8,
+            kv_buffer=[
+                torch.arange(pages * 37440)
+                .remainder(251)
+                .to(torch.uint8)
+                .view(pages, -1)
+            ],
+            translate_loc_from_full_to_hisparse_device=lambda x: (
+                x[(x + 1) % 4 == 0] // 4
+            ),
+        )
+
+    def get_hisparse_kvcache(self):
+        return self.pool
+
+    def get_kvcache(self):
+        return None
+
+
 def cpu_modules():
     if os.environ.get("HISPARSE_DS_CONFIG"):
         from yr.datasystem import hisparse as sdk
     elif source := os.getenv("HS_NATIVE_SDK"):
-        sdk = load("sglang_source_sdk", Path(source) / "python/yr/datasystem/hisparse.py")
+        sdk = load(
+            "sglang_source_sdk", Path(source) / "python/yr/datasystem/hisparse.py"
+        )
     else:
         sdk = load_test_sdk()
     with patch.dict(sys.modules, {"yr.datasystem.hisparse": sdk}):
@@ -89,10 +117,16 @@ def cpu_modules():
         "sglang.srt.managers.scheduler_components.request_list": SimpleNamespace(
             move=lambda acts, dest: dest.extend(acts),
         ),
+        "sglang.srt.mem_cache.allocator.hisparse": SimpleNamespace(
+            DeepSeekV4HiSparseTokenToKVPoolAllocator=CPUC4Allocator,
+        ),
         "sglang.srt.mem_cache.hisparse_memory_pool": SimpleNamespace(
             HiSparseDSATokenToKVPool=object
         ),
-        "sglang.srt.runtime_context": SimpleNamespace(get_parallel=Mock()),
+        "sglang.srt.runtime_context": SimpleNamespace(
+            get_parallel=Mock(),
+            get_disagg=lambda: SimpleNamespace(disaggregation_mode="null"),
+        ),
         "sglang.srt.environ": SimpleNamespace(envs=Mock()),
     }
     with patch.dict(sys.modules, names):
@@ -164,6 +198,24 @@ class GrantEndpoint(NativeKVFixture):
 
     def native_read_stats(self):
         return {}
+
+
+class IndexedC4Endpoint(GrantEndpoint):
+    def __init__(self):
+        import rows_memory
+
+        super().__init__()
+        self.backend = rows_memory.KVClient()
+
+    def supports_native_rows(self):
+        return True
+
+    def native_row_backend(self):
+        return self.backend
+
+    def set_immutable(self, key, value, *, durable, dependencies=()):
+        super().set_immutable(key, value, durable=durable, dependencies=dependencies)
+        self.backend.Save(key, self.objects[key])
 
 
 class RowTableFixture(dict):
@@ -636,6 +688,194 @@ class TestHostOnload(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "connect"):
                     c.DataSystemCoordinator(datasystem=options, **args)
                 connect.assert_called_with({}, require_prefix_candidate=bool(options))
+
+    def test_c4_requires_explicit_private_layout_before_opening_store(self):
+        allocator = CPUC4Allocator()
+        args = {
+            "token_to_kv_pool_allocator": allocator,
+            "device": "cuda",
+            "num_draft_tokens": 0,
+        }
+        with patch.object(self.coord, "open_store") as connect:
+            for config in (
+                {},
+                {"c4_storage": "auto"},
+                {"c4_storage": "native", "compatibility_id": "prefix"},
+                {"c4_storage": "native", "pd_handoff_mode": "adopt"},
+            ):
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    self.coord.DataSystemCoordinator(datasystem=config, **args)
+            with (
+                patch.object(
+                    self.coord,
+                    "get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode="decode"),
+                ),
+                self.assertRaisesRegex(ValueError, "without P/D"),
+            ):
+                self.coord.DataSystemCoordinator(
+                    datasystem={"c4_storage": "native"}, **args
+                )
+            allocator.pool.bytes_per_page_padded = 37376
+            with self.assertRaisesRegex(ValueError, "C4 page buffer"):
+                self.coord.DataSystemCoordinator(
+                    datasystem={"c4_storage": "native"}, **args
+                )
+            with self.assertRaisesRegex(TypeError, "DeepSeek V4 HiSparse allocator"):
+                self.coord.DataSystemCoordinator(
+                    datasystem={"c4_storage": "interleaved"},
+                    token_to_kv_pool_allocator=Mock(),
+                )
+            connect.assert_not_called()
+
+    def _c4_worker(self, mode, store):
+        allocator = CPUC4Allocator()
+
+        def init(worker, *, ingress_tokens, **kwargs):
+            self.assertEqual(ingress_tokens, 64)
+            worker.device = "cpu"
+            worker.top_k = 2
+            worker.ack_staging_queue = []
+            worker.decode_producer_stream = None
+            worker._prefetch_groups = {}
+            worker._is_shared_index_layer = [False]
+            worker._pool_layer_index = None
+            worker.req_device_buffer_tokens = torch.full(
+                (1, 1, 65), -1, dtype=torch.int32
+            )
+            worker.mem_pool_device = allocator.pool
+            worker.compress_ratio = allocator.pool.compress_ratio
+            worker.page_size = allocator.pool.page_size
+            worker.item_size_bytes = allocator.pool.kv_cache_total_dim
+            worker.device_buffer_size = 64
+            worker.enable_prefetch = False
+            worker.req_to_token_pool = SimpleNamespace(
+                req_to_token=torch.arange(768).view(1, -1)
+            )
+            worker.req_to_host_pool = torch.full((1, 256), -1, dtype=torch.int64)
+            worker.req_to_device_buffer = torch.zeros_like(worker.req_to_host_pool)
+
+        with (
+            patch.object(CPUKernel, "__init__", init),
+            patch.object(self.coord, "open_store", return_value=store) as connect,
+        ):
+            c = self.coord.DataSystemCoordinator(
+                datasystem={"c4_storage": mode, "extent_pages": 2},
+                token_to_kv_pool_allocator=allocator,
+                num_draft_tokens=0,
+                device="cuda",
+            )
+        connect.assert_called_once_with(
+            {"extent_pages": 2}, require_prefix_candidate=False
+        )
+        self.addCleanup(c._page_source.close)
+        return c
+
+    @patch.dict(
+        os.environ,
+        HISPARSE_READ_POLICY="exact",
+        HISPARSE_NATIVE_ROWS="0",
+        HISPARSE_NATIVE_INDEX="0",
+        HISPARSE_PRIVATE_TAIL_BYTES="1048576",
+    )
+    def test_c4_private_extent_swap_and_aligned_decode(self):
+        for mode in ("native", "interleaved"):
+            with self.subTest(mode=mode):
+                self._c4_roundtrip(mode, GrantEndpoint())
+        if os.getenv("HISPARSE_TEST_ROWS_MEMORY") == "1":
+            with patch.dict(
+                os.environ,
+                HISPARSE_NATIVE_ROWS="required",
+                HISPARSE_NATIVE_INDEX="required",
+                HISPARSE_NATIVE_ROWS_MIN="1",
+                HISPARSE_SCOPED_READS="1",
+                HISPARSE_MERGE_TAILS="1",
+            ):
+                for mode, intervals in (("native", 10), ("interleaved", 4)):
+                    with self.subTest(indexed=mode):
+                        stats = self._c4_roundtrip(mode, IndexedC4Endpoint())
+                        self.assertEqual(stats["read_index_batches"], 3)
+                        self.assertEqual(stats["read_index_bytes"], 5 * 584)
+                        self.assertEqual(stats["read_index_intervals"], intervals)
+
+    def _c4_roundtrip(self, mode, endpoint):
+        store = self.sdk.HiSparseStore(
+            endpoint,
+            8 << 20,
+            native_read_mode="client",
+            native_read_trusted=True,
+            extent_pages=2,
+            integrity_mode="standard",
+            profile=True,
+        )
+        c = self._c4_worker(mode, store)
+        req = self.req(0)
+        req.extend_end = 767
+        c._skip_first_backup = [True]
+        tensor = c.kv_layers[0]
+        original = tensor.clone()
+
+        def row(data, position):
+            page, offset = divmod(position, 64)
+            v, s = offset * 576, 64 * 576 + offset * 8
+            return torch.cat((data[page, v : v + 576], data[page, s : s + 8]))
+
+        c.admit_request_into_staging(req)
+        self.addCleanup(c.release_request, req)
+        state = c.requests[0]
+        self.assertEqual(state.length, 191)
+        self.assertTrue(torch.equal(c.req_to_host_pool[0, :191], torch.arange(191)))
+        self.assertTrue(c.req_to_host_pool[0, 191:].eq(-1).all())
+        self.assertFalse(state.holds)
+        self.assertFalse(c.index_layers)
+        parent = state.pages[0, 0][1].parent
+        self.assertEqual(state.pages[0, 1][1].parent, parent)
+        backing = endpoint.objects[parent.key]
+        stride = 37440 if mode == "native" else 37376
+        self.assertEqual(len(backing), 2 * stride)
+        if mode == "interleaved":
+            self.assertEqual(
+                backing[: 584 * 128],
+                b"".join(row(original, i).numpy().tobytes() for i in range(128)),
+            )
+        else:
+            for page in range(2):
+                offset = page * stride
+                self.assertEqual(
+                    backing[offset : offset + 37376],
+                    original[page, :37376].numpy().tobytes(),
+                )
+        for length in range(768, 774):
+            c.req_to_device_buffer[0, 64] = 193 if length < 773 else 194
+            c._eager_backup_previous_token(
+                None, None, torch.tensor([length]), torch.tensor([0])
+            )
+            self.assertEqual(state.length, (length - 1) // 4)
+        c._write_pipeline.seals.poll(drain=True)
+        tensor.fill_(253)
+        c.swap_in_selected_pages(
+            torch.tensor([0]), torch.tensor([193]), torch.tensor([[63, 64]]), 0
+        )
+        self.assertTrue(torch.equal(row(tensor, 9), row(original, 63)))
+        self.assertTrue(torch.equal(row(tensor, 10), row(original, 64)))
+        c._apply_plan(np.array([[0, 191, 128], [0, 192, 255]], dtype=np.int64), 0)
+        self.assertTrue(torch.equal(row(tensor, 128), row(original, 193)))
+        self.assertTrue(torch.equal(row(tensor, 255), row(original, 194)))
+        scattered = np.array([[0, 91, 64], [0, 1, 65], [0, 91, 66]], dtype=np.int64)
+        c._apply_plan(scattered, 0)
+        for _, source, dest in scattered:
+            self.assertTrue(torch.equal(row(tensor, dest), row(original, source)))
+        self.assertTrue(tensor[:, 37376:].eq(253).all())
+        with self.assertRaisesRegex(ValueError, "hot slot"):
+            c._apply_plan([(0, 1, 256)], 0)
+        with self.assertRaisesRegex(ValueError, "P/D"):
+            c.prepare_pd_receive(req, 767, allow_prefix=False)
+        with self.assertRaisesRegex(ValueError, "P/D"):
+            c.admit_request_direct(req)
+        c.release_request(req)
+        self.assertEqual(c.store.window_used, 0)
+        self.assertFalse(endpoint.objects)
+        return c.store.profile_snapshot()
 
     def purge_prefixes(self, store, keys):
         op_ids = []

@@ -1,4 +1,4 @@
-"""DataSystem backing pages for the single-step CUDA DSA coordinator."""
+"""DataSystem backing pages for single-step CUDA DSA and private DeepSeek V4 C4."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from hisparse_onload import (
     write_blocks,
 )
 from hisparse_onload.prefix_snapshot import PrefixLookup
-
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseAct,
     HiSparseCoordinator,
@@ -33,8 +32,11 @@ from sglang.srt.managers.hisparse_page_source import (
     export_miss_plan,
 )
 from sglang.srt.managers.scheduler_components.request_list import move
+from sglang.srt.mem_cache.allocator.hisparse import (
+    DeepSeekV4HiSparseTokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,7 @@ def requires_healthy_device(method):
 
 class DataSystemCoordinator(HiSparseCoordinator):
     plan_only = True
+    c4_storage = None
     handoff = None
     mapped_reader = None
     indexer_queue = None
@@ -94,8 +97,49 @@ class DataSystemCoordinator(HiSparseCoordinator):
             )
             or os.getenv("HISPARSE_INDEXER_QUEUE", "0") != "0"
         ):
-            raise ValueError("mapped history needs local DataSystem and a dedicated reader")
+            raise ValueError(
+                "mapped history needs local DataSystem and a dedicated reader"
+            )
         return budget
+
+    @staticmethod
+    def _c4_storage(allocator, params, budget):
+        from hisparse_onload import C4Storage, Segment
+
+        if not isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator):
+            raise TypeError("c4_storage requires a DeepSeek V4 HiSparse allocator")
+        if (
+            get_disagg().disaggregation_mode != "null"
+            or budget
+            or params.get("compatibility_id") is not None
+            or any(k.startswith("pd_handoff_") for k in params)
+        ):
+            raise ValueError(
+                "DataSystem C4 supports private requests only, without P/D, "
+                "shared prefixes or mapped history"
+            )
+        pool = allocator.get_hisparse_kvcache()
+        if (
+            pool.compress_ratio != 4
+            or pool.bytes_per_page_padded != 37440
+            or pool.kv_cache_total_dim != 584
+            or pool.store_dtype != torch.uint8
+            or not pool.kv_buffer
+            or any(
+                t.dtype != torch.uint8
+                or t.ndim != 2
+                or not t.shape[0]
+                or t.shape[1] != pool.bytes_per_page_padded
+                for t in pool.kv_buffer
+            )
+        ):
+            raise ValueError("invalid DeepSeek V4 C4 page buffer")
+        layout = RowLayout(
+            pool.page_size,
+            pool.bytes_per_page_padded,
+            (Segment(0, 576, 576), Segment(pool.page_size * 576, 8, 8)),
+        )
+        return C4Storage.create(layout, params.pop("c4_storage"))
 
     def __init__(self, *, datasystem, **kwargs):
         params = dict(datasystem)
@@ -104,16 +148,30 @@ class DataSystemCoordinator(HiSparseCoordinator):
         queue = os.getenv("HISPARSE_INDEXER_QUEUE", "0")
         if queue not in ("0", "1"):
             raise ValueError("expected HISPARSE_INDEXER_QUEUE=0 or 1")
-        pool = kwargs["token_to_kv_pool_allocator"].get_kvcache()
+        allocator = kwargs["token_to_kv_pool_allocator"]
+        if "c4_storage" in params:
+            self.c4_storage = self._c4_storage(allocator, params, budget)
+            pool = allocator.get_hisparse_kvcache()
+        else:
+            pool = allocator.get_kvcache()
+            if isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator):
+                raise ValueError(
+                    "DeepSeek V4 requires c4_storage=native or interleaved"
+                )
         if (
             torch.version.hip
             or torch.device(kwargs["device"]).type != "cuda"
-            or not isinstance(pool, HiSparseDSATokenToKVPool)
-            or pool.index_kpool != 1
+            or (
+                self.c4_storage is None
+                and (
+                    not isinstance(pool, HiSparseDSATokenToKVPool)
+                    or pool.index_kpool != 1
+                )
+            )
             or kwargs["num_draft_tokens"]
         ):
             raise ValueError(
-                "DataSystem HiSparse requires single-step CUDA DSA with unpooled index keys"
+                "DataSystem HiSparse requires single-step CUDA DSA with unpooled index keys or C4"
             )
         if any(t.numel() and not t.is_contiguous() for t in pool.kv_buffer):
             raise ValueError("DataSystem HiSparse requires contiguous MLA rows")
@@ -126,7 +184,11 @@ class DataSystemCoordinator(HiSparseCoordinator):
             and handoff_mode != "adopt"
         ):
             raise ValueError("native_read_prebind requires pd_handoff_mode=adopt")
-        if params.get("extent_pages", 1) != 1 and handoff_mode != "adopt":
+        if (
+            params.get("extent_pages", 1) != 1
+            and handoff_mode != "adopt"
+            and self.c4_storage is None
+        ):
             raise ValueError("extent_pages requires pd_handoff_mode=adopt")
         if handoff_mode != "copy" and secret_env is None:
             raise ValueError("pd_handoff_mode requires pd_handoff_secret_env")
@@ -181,18 +243,24 @@ class DataSystemCoordinator(HiSparseCoordinator):
             raise ValueError("DataSystem SDK lacks request handoff support")
         super().__init__(**kwargs, ingress_tokens=ingress)
         self.transfer = PageTransfer(self.store)
-        self.row_layout = RowLayout.linear(self.page_size, self.item_size_bytes)
-        self.index_layers = {
-            i: t for i, t in enumerate(pool.index_key_cache.buffer) if t.numel()
-        }
         self.kv_layers = {i: t for i, t in enumerate(pool.kv_buffer) if t.numel()}
-        if any(
-            t.stride(0) * t.element_size() != self.item_size_bytes
-            for t in self.kv_layers.values()
-        ):
-            raise ValueError("host and device MLA row sizes differ")
+        if self.c4_storage is not None:
+            self.row_layout = self.c4_storage.device
+            self.index_layers = {}
+            page_bytes = self.c4_storage.storage.page_bytes
+        else:
+            self.row_layout = RowLayout.linear(self.page_size, self.item_size_bytes)
+            self.index_layers = {
+                i: t for i, t in enumerate(pool.index_key_cache.buffer) if t.numel()
+            }
+            if any(
+                t.stride(0) * t.element_size() != self.item_size_bytes
+                for t in self.kv_layers.values()
+            ):
+                raise ValueError("host and device MLA row sizes differ")
+            page_bytes = self.row_layout.page_bytes
         largest_page = max(
-            [self.page_size * self.item_size_bytes]
+            [page_bytes]
             + [
                 t.stride(0) * t.element_size()
                 for t in self.index_layers.values()
@@ -400,6 +468,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
 
     @requires_healthy_device
     def prepare_pd_receive(self, req, length, *, allow_prefix):
+        if self.c4_storage is not None:
+            raise ValueError("private DataSystem C4 rows cannot be used for P/D")
         if self.handoff and allow_prefix and 0 < length == len(req.origin_input_ids):
             return self.handoff.prepare(req, length)
         if req.rid in self._pd_prefixes:
@@ -500,7 +570,9 @@ class DataSystemCoordinator(HiSparseCoordinator):
 
     @cached_property
     def _page_source(self):
-        return DataSystemPageSource(self.transfer, self.row_layout, self.kv_layers)
+        return DataSystemPageSource(
+            self.transfer, self.row_layout, self.kv_layers, c4=self.c4_storage
+        )
 
     @property
     def _write_pipeline(self):
@@ -617,8 +689,13 @@ class DataSystemCoordinator(HiSparseCoordinator):
         )
         start = device_module.Event()
         start.record()
-        self._admit(req, physical.cpu(), self.kv_layers, logical.cpu())
-        self._set_logical_rows(slot, logical.numel())
+        if self.c4_storage is not None:
+            if physical.numel() != logical.numel() // self.compress_ratio:
+                raise ValueError("invalid C4 compressed prefill length")
+            self._admit(req, physical.cpu(), self.kv_layers, ())
+        else:
+            self._admit(req, physical.cpu(), self.kv_layers, logical.cpu())
+        self._set_logical_rows(slot, physical.numel())
         finish = device_module.Event()
         finish.record()
         req.hisparse_staging = True
@@ -626,6 +703,8 @@ class DataSystemCoordinator(HiSparseCoordinator):
 
     @requires_healthy_device
     def admit_request_direct(self, req):
+        if self.c4_storage is not None:
+            raise ValueError("private DataSystem C4 rows cannot be used for P/D")
         slot = req.kv.req_pool_idx
         length = self.host_token_len(req.kv.kv_allocated_len)
         if slot not in self.requests:
@@ -691,8 +770,14 @@ class DataSystemCoordinator(HiSparseCoordinator):
         for slot, length in zip(req_pool_indices_cpu.tolist(), seq_lens_cpu.tolist()):
             if self._skip_first_backup[slot]:
                 self._skip_first_backup[slot] = False
-            elif length - 1 != self.requests[slot].length:
-                pending.append((slot, length - 2))
+                continue
+            previous = length - 1
+            if self.c4_storage is not None:
+                previous, remainder = divmod(previous, self.compress_ratio)
+                if remainder:
+                    continue
+            if previous != self.requests[slot].length:
+                pending.append((slot, previous - 1))
         if not pending:
             return
         if self.decode_producer_stream is not None:
